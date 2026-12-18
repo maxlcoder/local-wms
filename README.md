@@ -12,41 +12,9 @@
 | `apps/ios` | SwiftUI iOS 客户端和 XcodeGen 项目配置 |
 | `h5` | 早期浏览器本地原型。其数据与共享 API 独立 |
 
-## 本地启动
+## 启动与构建
 
-使用 Docker Compose 启动 PostgreSQL、Redis 和 API。Web 使用 Node.js 18 或以上版本。
-
-```sh
-docker compose up --build -d
-npm install
-```
-
-根目录使用 npm workspaces 统一安装。各 Web 应用通过自己的 `package.json` 声明依赖和构建命令，`apps/shared` 提供共用模块。
-
-在不同终端运行所需 Web 入口。
-
-| 命令 | 页面 |
-|---|---|
-| `npm run h5` | http://localhost:5173 |
-| `npm run pc` | http://localhost:5174 |
-| `npm run admin` | http://localhost:5175 |
-| `npm run build` | 构建各应用的 `dist` 目录 |
-
-也可以单独操作指定工作区，例如 `npm run build --workspace @local-wms/h5` 或 `npm run dev --workspace @local-wms/admin`。
-
-三端可使用同一账户登录。Vite 将 `/api` 转发到本机的 8080 端口。静态部署时由反向代理将同源的 `/api` 转发至 Gin。
-
-## iOS
-
-在安装 Xcode、iOS 16 或更高版本模拟器和 XcodeGen 的 Mac 上运行：
-
-```sh
-cd apps/ios
-xcodegen generate
-open LocalWMS.xcodeproj
-```
-
-在模拟器运行 `LocalWMS`。模拟器默认使用 `http://localhost:8080`。真机请使用真机可访问的 HTTPS 服务地址。
+见[系统启动指南](系统启动指南.md)，涵盖后端、三个 Web 端、iOS、验收和常见故障。
 
 ## 首版边界
 
