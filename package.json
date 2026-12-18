@@ -1,0 +1,16 @@
+{
+  "name": "local-wms",
+  "private": true,
+  "workspaces": [
+    "apps/h5",
+    "apps/pc",
+    "apps/admin",
+    "apps/shared"
+  ],
+  "scripts": {
+    "h5": "npm run dev --workspace @local-wms/h5",
+    "pc": "npm run dev --workspace @local-wms/pc",
+    "admin": "npm run dev --workspace @local-wms/admin",
+    "build": "npm run build --workspaces --if-present"
+  }
+}

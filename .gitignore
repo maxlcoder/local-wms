@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.DS_Store
+DerivedData/
+*.xcuserstate
+xcuserdata/
+apps/ios/LocalWMS.xcodeproj/

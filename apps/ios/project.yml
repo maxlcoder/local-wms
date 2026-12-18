@@ -1,0 +1,17 @@
+name: LocalWMS
+options:
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  LocalWMS:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.localwms.ios
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: 衣仓
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.business
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: 连接局域网中的库存服务
+        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking: YES

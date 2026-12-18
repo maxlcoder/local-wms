@@ -1,0 +1,13 @@
+:root{--adm-color-primary:#854054;--adm-color-background:#fff}
+body{margin:0;background:#f7f4f1;color:#291f24;font:16px/1.5 system-ui,sans-serif}
+.mobile-header{background:#fff;border-bottom:1px solid #ebe3df;padding-inline:16px}
+.mobile-main{width:min(100% - 24px,580px);margin:12px auto 32px}
+.mobile-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:14px 0}
+.mobile-heading h1{font-size:1.4rem;margin:0}
+.mobile-login,.warehouse-card,.mobile-list{margin-top:12px}
+.mobile-summary{display:flex;gap:16px;margin-top:12px;color:#655960}
+.stock-actions,.item-actions{margin:9px 0}
+.mobile-meta,.sheet-context{color:#655960;font-size:13px;overflow-wrap:anywhere}
+.sheet-context{margin:8px 16px}
+.mobile-sheet{max-height:85vh;max-height:85dvh;overflow:auto;border-radius:16px 16px 0 0;padding-bottom:env(safe-area-inset-bottom)}
+.adm-tabs{margin-top:8px}
