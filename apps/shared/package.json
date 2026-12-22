@@ -5,7 +5,12 @@
   "type": "module",
   "exports": {
     "./api": "./api.js",
-    "./desktop": "./App.jsx"
+    "./desktop": "./App.jsx",
+    "./catalog": "./CatalogEditor.jsx",
+    "./library": "./ProductLibrary.jsx",
+    "./warehouse-sync": "./WarehouseSync.jsx",
+    "./damaged-stock": "./damagedStock.js",
+    "./captcha": "./Captcha.jsx"
   },
   "peerDependencies": {
     "antd": "^5.22.0",

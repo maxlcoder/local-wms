@@ -1,15 +1,20 @@
+import {CaptchaImage,useCaptcha} from '@local-wms/shared/captcha';
+import {damagedTotal} from '@local-wms/shared/damaged-stock';
+import WarehouseSync from '@local-wms/shared/warehouse-sync';
+import ProductLibrary from '@local-wms/shared/library';
 import React, {useEffect, useState} from 'react';
 import {
   Button, Card, Empty, Form, Input, List, NavBar, NoticeBar,
   Popup, SearchBar, Selector, Space, Tabs, Tag
 } from 'antd-mobile';
-import {api} from '@local-wms/shared/api';
+import {api, saveResource} from '@local-wms/shared/api';
+import CatalogEditor from '@local-wms/shared/catalog';
 import './mobile.css';
 
 const sessionKey = 'wms-session';
 const actions = {
-  warehouse:'创建仓库', product:'新建商品规格', attach:'从商品库添加',
-  receipt:'入库', sale:'销售', count:'盘点', return:'退货', damaged_return:'残次退货'
+  warehouse:'创建仓库', product:'新建商品', edit:'编辑商品', attach:'从商品库添加',
+  receipt:'入库', sale:'销售', count:'盘点', return:'退货', damaged_return:'残次退货', recovery:'转为可售'
 };
 const required = [{required:true, message:'请填写或选择此项'}];
 const option = values => values.map(value => ({value,label:value}));
@@ -29,16 +34,27 @@ function ChoiceField({name, label, options}) {
 
 function Login({submit, busy}) {
   const [register, setRegister] = useState(false);
+  const captcha = useCaptcha();
+  const [answer,setAnswer] = useState("");
   return <Card title="门店库存" className="mobile-login">
-    <Tabs activeKey={register ? 'register' : 'login'} onChange={key => setRegister(key === 'register')}>
+    <Tabs activeKey={register ? 'register' : 'login'} onChange={key => {setRegister(key === 'register'); setAnswer(""); captcha.refresh();}}>
       <Tabs.Tab title="登录" key="login"/>
       <Tabs.Tab title="注册" key="register"/>
     </Tabs>
-    <Form key={String(register)} layout="vertical" onFinish={values => submit(register,values)}
-      footer={<Button block color="primary" type="submit" loading={busy}>{register ? '注册' : '登录'}</Button>}>
+    <Form key={String(register)} layout="vertical" onFinish={async values => {
+      if (!captcha.challenge || !/^\d{6}$/.test(answer) || busy) return;
+      await submit(register,{...values,captchaId:captcha.challenge.id,captchaAnswer:answer});
+      setAnswer('');
+      captcha.refresh();
+    }}
+      footer={<Button block color="primary" type="submit" disabled={!captcha.challenge || !/^\d{6}$/.test(answer)} loading={busy}>{register ? '注册' : '登录'}</Button>}>
       <TextField name="name" label="账户" autoComplete="username"/>
-      <Form.Item name="password" label="密码" rules={[{required:true,min:8,max:72,message:'请输入 8 至 72 个字符的密码'}]}>
+      <Form.Item name="password" label="密码" rules={[{required:true,min:register ? 8 : 1,max:72,message:register?'请输入 8 至 72 个字符的密码':'请输入密码'}]}>
         <Input type="password" autoComplete={register ? 'new-password' : 'current-password'}/>
+      </Form.Item>
+      <Form.Item label="图形验证码">
+        <CaptchaImage captcha={captcha} disabled={busy}/>
+        <Input aria-label="图形验证码" value={answer} onChange={setAnswer} inputMode="numeric" maxLength={6} placeholder="输入图中的六位数字"/>
       </Form.Item>
     </Form>
   </Card>;
@@ -50,33 +66,28 @@ function CommandFields({command, state}) {
     <TextField name="name" label="仓库名称" maxLength={60}/>
     <ChoiceField name="type" label="仓库类型" options={option(['门店仓','后备仓','中心仓','其他'])}/>
   </>;
-  if (kind === 'product') return <>
-    <TextField name="code" label="款号" maxLength={80}/>
-    <TextField name="name" label="商品名称" maxLength={80}/>
-    <ChoiceField name="category" label="品类" options={option(['服装','帽子','首饰','其他'])}/>
-    <TextField name="spec" label="规格" optional placeholder="例如 黑色 / M"/>
-    <ChoiceField name="unit" label="计量单位" options={option(['件','顶','对','条','套'])}/>
-    <TextField name="barcode" label="条码" optional/>
-    <Form.Item name="threshold" label="低库存阈值"
-      rules={[{pattern:/^\d{1,8}$/,message:'请输入非负整数'}]}>
-      <Input inputMode="numeric"/>
-    </Form.Item>
-  </>;
   if (kind === 'attach') return <ChoiceField name="sku" label="商品规格"
-    options={state.products.filter(p => !Object.hasOwn(warehouse.stock,p.id))
+    options={state.products.filter(p => !p.archived && !Object.hasOwn(warehouse.stock,p.id))
       .map(p => ({value:p.id,label:`${p.code} · ${p.name} · ${p.spec}`}))}/>;
-  const maximum = kind === 'return' ? record.qty - record.returned : 100000000;
+  const maximum = kind === 'return' ? record.qty - record.returned : kind === 'recovery' ? record.damagedBalance : 100000000;
   return <>
-    {kind === 'count' && <p className="sheet-context">当前账面库存 {record.balance}</p>}
-    <Form.Item name="qty" label={kind === 'count' ? '实盘数量' : '数量'} rules={[{
-      validator:(_, value) => /^\d+$/.test(value ?? '') && Number(value) >= (kind === 'count' ? 0 : 1) &&
+    {kind === 'count' && <p className="sheet-context">当前账面可售 {record.balance} · 残次 {record.damagedBalance}</p>}
+    <Form.Item name="qty" label={kind === 'count' ? '实盘可售数量' : kind === 'receipt' ? '可售入库数量' : '数量'} rules={[{
+      validator:(_, value) => /^\d+$/.test(value ?? '') && Number(value) >= (['count','receipt'].includes(kind) ? 0 : 1) &&
         Number(value) <= maximum ? Promise.resolve() : Promise.reject(new Error(`请输入有效数量（上限 ${maximum}）`))
     }]}>
       <Input inputMode="numeric"/>
     </Form.Item>
+    {['receipt','count'].includes(kind) && <Form.Item name="damagedQty"
+      label={kind === 'count' ? '实盘残次数量' : '残次入库数量'}
+      rules={[{validator:(_,value) => /^\d+$/.test(value ?? '') && Number(value)<=100000000
+        ? Promise.resolve() : Promise.reject(new Error('请输入有效残次数量'))}]}>
+      <Input inputMode="numeric"/>
+    </Form.Item>}
     {kind === 'return' && <ChoiceField name="condition" label="退货状态"
       options={[{value:'sellable',label:'可再次销售'},{value:'damaged',label:'残次'}]}/>}
-    <TextField name="note" label="备注" maxLength={120} optional/>
+    {kind === 'recovery' && <p className="sheet-context">当前可售 {record.balance} · 当前残次 {record.damagedBalance}。复检合格后填写转为可售的数量。</p>}
+    <TextField name="note" label={kind === 'recovery' ? '复检或处理说明' : '备注'} maxLength={120} optional={kind !== 'recovery'}/>
   </>;
 }
 
@@ -91,18 +102,18 @@ function buildCommand(command, values) {
   switch (kind) {
     case 'warehouse':
       return {...result,name:values.name,type:values.type[0]};
-    case 'product':
-      return {...result,product:{...values,category:values.category[0],unit:values.unit[0],threshold:Number(values.threshold || 0)}};
     case 'attach':
       return {...result,sku:values.sku[0]};
     default:
       return {...result,sku:kind === 'return' ? record.sku : record.id,qty:Number(values.qty),note:values.note,
-        ...(kind === 'count' ? {expected:record.balance} : {}),
+        ...(kind === 'count' ? {expected:record.balance,expectedDamaged:record.damagedBalance} : {}),
+        ...(['receipt','count'].includes(kind) ? {damagedQty:Number(values.damagedQty)} : {}),
         ...(kind === 'return' ? {sale:record.id,damaged:values.condition[0] === 'damaged'} : {})};
   }
 }
 
 export default function MobileApp() {
+  const [library,setLibrary] = useState(false);
   const [session, setSession] = useState(() => JSON.parse(sessionStorage.getItem(sessionKey) || 'null'));
   const [state, setState] = useState(null);
   const [warehouseId, setWarehouseId] = useState('');
@@ -113,13 +124,16 @@ export default function MobileApp() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const warehouse = state?.warehouses.find(w => w.id === warehouseId) ?? state?.warehouses[0];
-  const stock = warehouse ? state.products.filter(p => Object.hasOwn(warehouse.stock,p.id)) : [];
-  const found = stock.filter(p => [p.name,p.code,p.spec,p.barcode].some(value => value.toLowerCase().includes(query.trim().toLowerCase())));
+  const stock = warehouse ? Object.values(warehouse.skus ?? {}).filter(p =>
+    !p.archived || warehouse.stock[p.id] > 0 || warehouse.damaged[p.id] > 0
+  ) : [];
+  const found = stock.filter(p => [p.name,p.code,p.spec,p.skuCode ?? "",p.barcode].some(value => value.toLowerCase().includes(query.trim().toLowerCase())));
 
   function updateSession(value) {
     if (value) sessionStorage.setItem(sessionKey,JSON.stringify(value));
     else sessionStorage.removeItem(sessionKey);
     setSession(value);
+    setLibrary(false);
     setState(null);
     setWarehouseId('');
     setSwitching(false);
@@ -141,7 +155,7 @@ export default function MobileApp() {
   useEffect(() => {
     if (!session) return;
     let cancelled = false;
-    api('state',session.token).then(data => {
+    api('inventory',session.token).then(data => {
       if (!cancelled) setState(data);
     }).catch(failure => {
       if (cancelled) return;
@@ -153,12 +167,12 @@ export default function MobileApp() {
 
   function open(kind, record) {
     setError('');
-    setCommand({kind,record,warehouse,id:commandId()});
+    setCommand({kind,record,warehouse:library ? undefined : warehouse,id:commandId()});
   }
 
   function submit(values) {
     return run(async () => {
-      const result = await api('commands',session.token,buildCommand(command,values));
+      const result = await saveResource(session.token,buildCommand(command,values));
       setState(result);
       if (command.kind === 'warehouse') {
         const created = result.warehouses.find(w => w.name === values.name.trim());
@@ -175,18 +189,19 @@ export default function MobileApp() {
   const feedback = error && <NoticeBar color="alert" content={error} wrap/>;
   return <>
     <NavBar back={null} className="mobile-header" right={session && <Button size="mini" disabled={busy}
-      onClick={() => run(async () => { await api('logout',session.token,{}); updateSession(null); })}>退出</Button>}>
+      onClick={() => run(async () => { await api('sessions/current',session.token,undefined,'DELETE'); updateSession(null); })}>退出</Button>}>
       衣仓
     </NavBar>
     <main className="mobile-main">
       {!command && feedback}
       {!session ? <Login busy={busy} submit={(register,values) =>
-        run(async () => updateSession(await api(register ? 'register' : 'login',null,values)))}/>
+        run(async () => updateSession(await api(register ? 'accounts' : 'sessions',null,values)))}/>
       : !state ? <p role="status">{error ? '暂时无法读取库存' : '正在读取库存…'}</p> : <>
-        <div className="mobile-heading"><h1>库存工作台</h1>
-          <Button color="primary" size="small" onClick={() => open('warehouse')}>创建仓库</Button>
+        <div className="mobile-heading"><h1>{library ? "商品库" : "库存工作台"}</h1>
+          {!library && <Space><Button size="small" onClick={()=>setLibrary(true)}>商品库</Button>
+            <Button color="primary" size="small" onClick={() => open('warehouse')}>创建仓库</Button></Space>}
         </div>
-        {warehouse ? <>
+        {library ? <ProductLibrary initialWarehouse={warehouse?.id} state={state} token={session.token} onChange={setState} open={open} onBack={()=>setLibrary(false)}/> : warehouse ? <>
           <Card className="warehouse-card" title="当前仓库"
             extra={<Button size="mini" onClick={() => setSwitching(true)}>切换</Button>}>
             <strong>{warehouse.name}</strong> <Tag>{warehouse.type}</Tag>
@@ -201,25 +216,29 @@ export default function MobileApp() {
           </Tabs>
           {tab === 'stock' ? <>
             <Space wrap className="stock-actions">
-              <Button size="small" onClick={() => open('product')}>新建规格</Button>
-              <Button size="small" disabled={stock.length === state.products.length} onClick={() => open('attach')}>从商品库添加</Button>
+              <Button size="small" onClick={() => open('product')}>新建商品</Button>
+              <Button size="small" onClick={()=>setLibrary(true)}>从商品库添加</Button>
             </Space>
             <SearchBar value={query} onChange={setQuery} placeholder="搜索商品、款号、规格或条码"/>
             {found.length ? <List className="mobile-list">{found.map(p => {
               const balance = warehouse.stock[p.id];
-              return <List.Item key={p.id} extra={<Tag color={balance <= p.threshold ? 'warning' : 'success'}>{balance} {p.unit}</Tag>}>
-                <strong>{p.name}</strong>
-                <div className="mobile-meta">{p.code} · {p.spec} · {p.category}</div>
-                <Space wrap className="item-actions">{['receipt','sale','count'].map(kind =>
-                  <Button size="mini" key={kind} onClick={() => open(kind,{...p,balance})}>{actions[kind]}</Button>)}</Space>
+              return <List.Item key={p.id} extra={<Tag color={balance <= p.threshold ? 'warning' : 'success'}>可售 {balance} {p.unit}</Tag>}>
+                {(p.image || p.productImage) && <img className="catalog-thumbnail" src={p.image || p.productImage} alt={p.name}/>}
+                <strong>{p.name}{p.archived ? " · 已移除" : ""}</strong>
+                <div className="mobile-meta">{p.code} · {p.spec} · {p.category}{p.skuCode && " · SKU "+p.skuCode}</div>
+                <div>规格残次 {warehouse.damaged?.[p.id] ?? 0} {p.unit} · 本仓整款残次 {damagedTotal([warehouse],p)}</div>
+                <Space wrap className="item-actions">{[...(p.archived ? ['sale','count'] : ['receipt','sale','count']), ...(warehouse.damaged?.[p.id] > 0 ? ['recovery'] : [])].map(kind =>
+                  <Button size="mini" key={kind} onClick={() => open(kind,{...p,balance,damagedBalance:warehouse.damaged?.[p.id] ?? 0})}>{actions[kind]}</Button>)}
+                  {p.productId &&
+                    <WarehouseSync token={session.token} warehouse={warehouse} product={p} units={state.units} categories={state.categories} canExport={state.products.some(item=>!item.archived && item.productId===p.productId)} onChange={setState}/>}</Space>
               </List.Item>;
             })}</List> : <Empty description={query ? '没有匹配的商品规格' : '当前仓库还没有商品'}/>}
           </> : warehouse.events.length ? <List className="mobile-list">{[...warehouse.events].reverse().map(event => {
-            const product = state.products.find(p => p.id === event.sku);
+            const product = warehouse.skus?.[event.sku] ?? state.products.find(p => p.id === event.sku);
             return <List.Item key={event.id} extra={event.kind === 'sale' && event.returned < event.qty &&
               <Button size="mini" onClick={() => open('return',event)}>退货</Button>}>
               <strong>{actions[event.kind]} · {product?.name} · {product?.spec}</strong>
-              <div className="mobile-meta">数量 {event.qty} · 可售 {event.before} → {event.after}</div>
+              <div className="mobile-meta">数量 {event.qty} · 可售 {event.before} → {event.after}{event.damagedAfter != null && <> · 残次 {event.damagedBefore} → {event.damagedAfter}</>}</div>
               <div className="mobile-meta">{new Date(event.time).toLocaleString('zh-CN')}{event.note ? ' · ' + event.note : ''}</div>
             </List.Item>;
           })}</List> : <Empty description="暂无库存流水"/>}
@@ -237,13 +256,22 @@ export default function MobileApp() {
     <Popup visible={Boolean(command)} onMaskClick={() => { if (!busy) setCommand(null); }} bodyClassName="mobile-sheet">
       {command && <>
         <NavBar back={null} right={<Button disabled={busy} size="mini" onClick={() => setCommand(null)}>关闭</Button>}>{actions[command.kind]}</NavBar>
-        {command.kind !== 'warehouse' && <p className="sheet-context">{command.warehouse.name}</p>}
+        {command.kind !== 'warehouse' && <p className="sheet-context">{command.warehouse?.name ?? "商品库"}</p>}
         {feedback}
-        <Form key={command.id} layout="vertical" onFinish={submit}
-          initialValues={{threshold:'2',condition:['sellable']}}
+        {['product','edit'].includes(command.kind) ? <CatalogEditor key={command.id} state={state} code={command.record?.code} busy={busy}
+          submit={async body => {
+            let success = false;
+            await run(async () => {
+              setState(await saveResource(session.token,{...body,id:commandId(),warehouse:command.warehouse?.id},state));
+              if (body.kind === 'catalog') setCommand(null);
+              success = true;
+            });
+            return success;
+          }}/> : <Form key={command.id} layout="vertical" onFinish={submit}
+          initialValues={{threshold:'2',condition:['sellable'],damagedQty:command.kind==='count'?String(command.record.damagedBalance):'0'}}
           footer={<Button block type="submit" color="primary" loading={busy}>确认</Button>}>
           <CommandFields command={command} state={state}/>
-        </Form>
+        </Form>}
       </>}
     </Popup>
   </>;

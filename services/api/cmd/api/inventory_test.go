@@ -11,7 +11,7 @@ func TestWarehouseInventoryIsolationAndReturns(t *testing.T) {
  run(Command{Kind:"warehouse",Name:"门店仓",Type:"门店仓"})
  run(Command{Kind:"warehouse",Name:"后备仓",Type:"后备仓"})
  first, second := &state.Warehouses[0], &state.Warehouses[1]
- run(Command{Kind:"product",Warehouse:first.ID,Product:SKU{Code:"TS001",Name:"T 恤",Category:"服装",Spec:"黑色 / M",Unit:"件"}})
+ run(Command{Kind:"catalog",Warehouse:first.ID,Catalog:CatalogEdit{Code:"TS001",Name:"T 恤",Category:"服装",SKUs:[]SKU{{Spec:"黑色 / M",Unit:"件"}}}})
  sku := state.Products[0].ID
  run(Command{Kind:"attach",Warehouse:second.ID,SKU:sku})
  run(Command{Kind:"receipt",Warehouse:first.ID,SKU:sku,Qty:8})

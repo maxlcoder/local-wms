@@ -1,6 +1,7 @@
 import SwiftUI
 
 private struct Session: Decodable { let token: String; let name: String }
+private struct Captcha: Decodable { let id: String; let image: String }
 private struct Failure: Decodable { let error: String }
 private struct Inventory: Decodable {
     var warehouses: [Warehouse] = []
@@ -10,7 +11,9 @@ private struct Warehouse: Decodable, Identifiable {
     let id: String
     let name: String
     let type: String
+    let skus: [String: Product]?
     let stock: [String: Int]
+    let damaged: [String: Int]?
     let events: [Movement]
 }
 private struct Product: Decodable, Identifiable {
@@ -22,12 +25,27 @@ private struct Product: Decodable, Identifiable {
     let unit: String
     let barcode: String
     let threshold: Int
+    let productId: String?
+    let archived: Bool?
 }
+private func damagedTotal(_ warehouses: [Warehouse], product: Product) -> String {
+    var counts: [String: Int] = [:]
+    for warehouse in warehouses {
+        for sku in (warehouse.skus ?? [:]).values {
+            guard (sku.productId ?? sku.id) == (product.productId ?? product.id) else { continue }
+            counts[sku.unit, default: 0] += warehouse.damaged?[sku.id] ?? 0
+        }
+    }
+    return counts.isEmpty ? "0" : counts.keys.sorted().map { "\(counts[$0, default: 0]) \($0)" }.joined(separator: "、")
+}
+
 private struct Movement: Decodable, Identifiable {
     let id: String
     let sku: String
     let kind: String
     let qty: Int
+    let damagedBefore: Int?
+    let damagedAfter: Int?
     let before: Int
     let after: Int
     let returned: Int
@@ -39,12 +57,13 @@ private struct APIError: LocalizedError {
 
 @MainActor private final class InventoryStore: ObservableObject {
     @Published var session: Session?
+    @Published var captcha: Captcha?
     @Published var inventory = Inventory()
     @Published var error: String?
     @Published var busy = false
     var server = "http://localhost:8080"
 
-    private func request<T: Decodable>(_ path: String, body: [String: Any]? = nil) async throws -> T {
+    private func request<T: Decodable>(_ path: String, body: [String: Any]? = nil, method: String? = nil, key: String? = nil) async throws -> T {
         guard let url = URL(string: server.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/" + path),
               ["http", "https"].contains(url.scheme ?? ""), url.host != nil else {
             throw APIError(message: "请输入有效的服务地址")
@@ -57,6 +76,8 @@ private struct APIError: LocalizedError {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
+        if let method { request.httpMethod = method }
+        if let key { request.setValue(key, forHTTPHeaderField: "Idempotency-Key") }
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw APIError(message: (try? JSONDecoder().decode(Failure.self, from: data).error) ?? "服务请求失败")
@@ -72,27 +93,64 @@ private struct APIError: LocalizedError {
         catch { self.error = error.localizedDescription; return false }
     }
 
-    func authenticate(name: String, password: String, register: Bool) async {
+    func refreshCaptcha() async {
+        captcha = nil
+        _ = await perform { captcha = try await request("captchas", body: [:]) }
+    }
+
+    func authenticate(name: String, password: String, register: Bool, answer: String) async {
+        guard let challenge = captcha else { return }
+        captcha = nil
         await perform {
-            session = try await request(register ? "register" : "login", body: ["name": name, "password": password])
-            do { inventory = try await request("state") }
+            session = try await request(register ? "accounts" : "sessions", body: ["name": name, "password": password, "captchaId": challenge.id, "captchaAnswer": answer])
+            do { inventory = try await request("inventory") }
             catch { session = nil; throw error }
         }
+        if session == nil { await refreshCaptcha() }
     }
 
     func refresh() async {
-        await perform { inventory = try await request("state") }
+        await perform { inventory = try await request("inventory") }
     }
 
     func command(_ body: [String: Any]) async -> Bool {
-        await perform { inventory = try await request("commands", body: body) }
+        await perform {
+            var fields = body
+            let key = fields.removeValue(forKey: "id") as? String
+            let kind = fields.removeValue(forKey: "kind") as? String ?? ""
+            let warehouse = fields.removeValue(forKey: "warehouse") as? String ?? ""
+            let base = "warehouses/" + warehouse + "/"
+            switch kind {
+            case "warehouse":
+                inventory = try await request("warehouses", body: fields, key: key)
+            case "attach":
+                guard let sku = fields["sku"] as? String, !sku.isEmpty else { throw APIError(message: "请选择规格") }
+                inventory = try await request(base + "skus/" + sku, method: "PUT", key: key)
+            case "product":
+                guard var product = fields["product"] as? [String: Any], let code = product["code"] as? String else {
+                    throw APIError(message: "缺少商品资料")
+                }
+                product["warehouse"] = warehouse
+                if let existing = inventory.products.first(where: { $0.code == code && $0.archived != true }),
+                   let productId = existing.productId {
+                    inventory = try await request("products/" + productId + "/skus", body: product, key: key)
+                } else {
+                    product["skus"] = [product]
+                    inventory = try await request("products", body: product, key: key)
+                }
+            default:
+                let paths = ["receipt":"receipts", "sale":"sales", "return":"returns", "count":"counts", "recovery":"recoveries"]
+                guard let path = paths[kind] else { throw APIError(message: "未知库存操作") }
+                inventory = try await request(base + path, body: fields, key: key)
+            }
+        }
     }
 
     func signOut() async {
         await perform {
-            guard let session, let url = URL(string: server.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/logout") else { return }
+            guard let session, let url = URL(string: server.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/sessions/current") else { return }
             var request = URLRequest(url: url)
-            request.httpMethod = "POST"
+            request.httpMethod = "DELETE"
             request.setValue("Bearer " + session.token, forHTTPHeaderField: "Authorization")
             let (_, response) = try await URLSession.shared.data(for: request)
             guard let status = (response as? HTTPURLResponse)?.statusCode, status == 204 || status == 401 else {
@@ -111,10 +169,11 @@ private struct Action: Identifiable {
     var product: String = ""
     var sale: String = ""
     var expected: Int = 0
+    var expectedDamaged: Int = 0
     var limit: Int = 100_000_000
     var title: String {
         ["warehouse":"创建仓库", "product":"新建规格", "attach":"从商品库添加",
-         "receipt":"入库", "sale":"销售", "count":"盘点", "return":"退货"][kind] ?? kind
+         "receipt":"入库", "sale":"销售", "count":"盘点", "recovery":"转为可售", "return":"退货"][kind] ?? kind
     }
 }
 
@@ -127,6 +186,7 @@ private struct Home: View {
     @State private var server = "http://localhost:8080"
     @State private var name = ""
     @State private var password = ""
+    @State private var captchaAnswer = ""
     @State private var selected = ""
     @State private var query = ""
     @State private var action: Action?
@@ -165,19 +225,43 @@ private struct Home: View {
             Section("账户") {
                 TextField("账户名称", text: $name).textInputAutocapitalization(.never)
                 SecureField("密码（至少 8 个字符）", text: $password)
-                Button("登录") { authenticate(register: false) }
-                Button("注册") { authenticate(register: true) }
-            }.disabled(store.busy || name.isEmpty || password.count < 8)
+                if let challenge = store.captcha,
+                   let encoded = challenge.image.split(separator: ",", maxSplits: 1).last,
+                   let data = Data(base64Encoded: String(encoded)), let picture = UIImage(data: data) {
+                    Image(uiImage: picture).accessibilityLabel("六位数字图形验证码")
+                }
+                Button("换一张") { refreshCaptcha() }.disabled(store.busy)
+                TextField("输入图中的六位数字", text: $captchaAnswer).keyboardType(.numberPad)
+                Button("登录") { authenticate(register: false) }.disabled(!canAuthenticate)
+                Button("注册") { authenticate(register: true) }.disabled(!canAuthenticate || password.count < 8)
+            }
         }
+        .task { await store.refreshCaptcha() }
+        .onChange(of: server) { _ in store.captcha = nil; captchaAnswer = "" }
+    }
+
+    private var canAuthenticate: Bool {
+        !store.busy && !name.isEmpty && !password.isEmpty && captchaAnswer.count == 6 && store.captcha != nil
+    }
+
+    private func refreshCaptcha() {
+        store.server = server
+        captchaAnswer = ""
+        Task { await store.refreshCaptcha() }
     }
 
     private func authenticate(register: Bool) {
         store.server = server
-        Task { await store.authenticate(name: name, password: password, register: register) }
+        let answer = captchaAnswer
+        captchaAnswer = ""
+        Task { await store.authenticate(name: name, password: password, register: register, answer: answer) }
     }
 
     private var stock: some View {
         List {
+            NavigationLink("商品库") {
+                ProductLibrary(store: store, action: $action)
+            }
             Section("仓库") {
                 if let warehouse {
                     Picker("当前仓库", selection: Binding(get: { warehouse.id }, set: { selected = $0 })) {
@@ -188,9 +272,8 @@ private struct Home: View {
             }
             if let warehouse {
                 Section("商品库存") {
-                    Button("新建商品规格") { action = Action(kind: "product", warehouse: warehouse.id) }
                     Button("从商品库添加") { action = Action(kind: "attach", warehouse: warehouse.id) }
-                    ForEach(store.inventory.products.filter { product in
+                    ForEach((warehouse.skus.map { Array($0.values) } ?? store.inventory.products).sorted { $0.id < $1.id }.filter { product in
                         warehouse.stock[product.id] != nil && (query.isEmpty ||
                             [product.name, product.code, product.spec, product.barcode].contains { $0.localizedCaseInsensitiveContains(query) })
                     }) { product in
@@ -199,11 +282,14 @@ private struct Home: View {
                 }
                 Section("库存流水") {
                     ForEach(Array(warehouse.events.reversed())) { event in
-                        let labels = ["receipt":"入库", "sale":"销售", "count":"盘点", "return":"退货", "damaged_return":"残次退货"]
-                        let product = store.inventory.products.first { $0.id == event.sku }
+                        let labels = ["receipt":"入库", "sale":"销售", "count":"盘点", "return":"退货", "damaged_return":"残次退货", "recovery":"转为可售"]
+                        let product = warehouse.skus?[event.sku] ?? store.inventory.products.first { $0.id == event.sku }
                         VStack(alignment: .leading) {
                             Text((labels[event.kind] ?? event.kind) + " · " + (product?.name ?? ""))
                             Text("\(event.before) → \(event.after)，数量 \(event.qty)").foregroundStyle(.secondary)
+                            if let before = event.damagedBefore, let after = event.damagedAfter {
+                                Text("残次 \(before) → \(after)").foregroundStyle(.secondary)
+                            }
                             if event.kind == "sale" && event.qty > event.returned {
                                 Button("退货") {
                                     action = Action(kind: "return", warehouse: warehouse.id, product: event.sku,
@@ -221,16 +307,81 @@ private struct Home: View {
     private func productRow(_ product: Product, warehouse: Warehouse) -> some View {
         let quantity = warehouse.stock[product.id] ?? 0
         return VStack(alignment: .leading, spacing: 6) {
-            Text(product.name).font(.headline)
+            Text(product.name + (product.archived == true ? " · 已移除" : "")).font(.headline)
             Text(product.code + " · " + product.spec).foregroundStyle(.secondary)
             Text("\(quantity) \(product.unit)").foregroundStyle(quantity <= product.threshold ? Color.red : Color.primary)
+            Text("规格残次 \(warehouse.damaged?[product.id] ?? 0) \(product.unit) · 本仓整款残次 \(damagedTotal([warehouse], product: product))")
             HStack {
-                ForEach(["receipt", "sale", "count"], id: \.self) { kind in
-                    let operation = Action(kind: kind, warehouse: warehouse.id, product: product.id, expected: quantity)
+                let damagedCount = warehouse.damaged?[product.id] ?? 0
+                let operations = product.archived == true ? ["sale", "count"] : ["receipt", "sale", "count"]
+                ForEach(operations + (damagedCount > 0 ? ["recovery"] : []), id: \.self) { kind in
+                    let operation = Action(kind: kind, warehouse: warehouse.id, product: product.id, expected: quantity, expectedDamaged: damagedCount, limit: kind == "recovery" ? damagedCount : 100_000_000)
                     Button(operation.title) { action = operation }
                 }
             }.buttonStyle(.borderless)
         }
+    }
+}
+
+private struct ProductLibrary: View {
+    @ObservedObject var store: InventoryStore
+    @Binding var action: Action?
+    @State private var search = ""
+    @State private var target = ""
+
+    private var groups: [[Product]] {
+        let active = store.inventory.products.filter { $0.archived != true }
+        let byProduct = Dictionary(grouping: active) { $0.productId ?? $0.code }
+        return byProduct.values.filter { rows in
+            search.isEmpty || rows.contains { product in
+                [product.code, product.name, product.spec, product.barcode, product.category]
+                    .contains { $0.localizedCaseInsensitiveContains(search) }
+            }
+        }.sorted { ($0.first?.code ?? "") < ($1.first?.code ?? "") }
+    }
+
+    var body: some View {
+        let warehouses = store.inventory.warehouses
+        let destination = warehouses.first { $0.id == target } ?? warehouses.first
+        List {
+            Button("新建商品规格") { action = Action(kind: "product") }
+            if let destination {
+                Picker("加入到", selection: Binding(get: { destination.id }, set: { target = $0 })) {
+                    ForEach(warehouses) { Text($0.name).tag($0.id) }
+                }
+            } else {
+                Button("创建仓库") { action = Action(kind: "warehouse") }
+            }
+            if groups.isEmpty { Text("暂无匹配商品").foregroundStyle(.secondary) }
+            ForEach(groups, id: \.first?.id) { rows in
+                if let first = rows.first {
+                    Section(first.name + " · " + first.code + " · " + first.category) {
+                        Text("各仓整款残次 " + damagedTotal(warehouses, product: first))
+                        ForEach(rows) { sku in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(sku.spec).font(.headline)
+                                ForEach(warehouses) { warehouse in
+                                    if let count = warehouse.stock[sku.id] {
+                                        Text("\(warehouse.name) · 可售 \(count) · 残次 \(warehouse.damaged?[sku.id] ?? 0) \(sku.unit)")
+                                    }
+                                }
+                                if let destination, destination.stock[sku.id] == nil {
+                                    Button("加入" + destination.name) {
+                                        Task {
+                                            _ = await store.command(["id": UUID().uuidString, "kind": "attach",
+                                                "warehouse": destination.id, "sku": sku.id])
+                                        }
+                                    }.disabled(store.busy)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("商品库")
+        .searchable(text: $search, prompt: "品名、款号、规格、品类或条码")
+        .refreshable { await store.refresh() }
     }
 }
 
@@ -247,6 +398,7 @@ private struct ActionForm: View {
     @State private var type = "门店仓"
     @State private var sku = ""
     @State private var quantity = ""
+    @State private var damagedQuantity = ""
     @State private var note = ""
     @State private var damaged = false
 
@@ -268,12 +420,17 @@ private struct ActionForm: View {
                     Picker("商品规格", selection: $sku) {
                         Text("请选择").tag("")
                         ForEach(store.inventory.products.filter { product in
-                            store.inventory.warehouses.first { $0.id == action.warehouse }?.stock[product.id] == nil
+                            product.archived != true && store.inventory.warehouses.first { $0.id == action.warehouse }?.stock[product.id] == nil
                         }) { product in Text(product.name + " · " + product.spec).tag(product.id) }
                     }
                 default:
-                    TextField(action.kind == "count" ? "实盘数量" : "数量", text: $quantity).keyboardType(.numberPad)
-                    TextField("备注", text: $note)
+                    TextField(action.kind == "count" ? "实盘可售数量" : action.kind == "receipt" ? "可售入库数量" : "数量", text: $quantity).keyboardType(.numberPad)
+                    TextField(action.kind == "recovery" ? "复检或处理说明" : "备注", text: $note)
+                    if action.kind == "receipt" || action.kind == "count" {
+                        TextField(action.kind == "count" ? "实盘残次数量" : "残次入库数量", text: $damagedQuantity)
+                            .keyboardType(.numberPad)
+                            .onAppear { damagedQuantity = String(action.kind == "count" ? action.expectedDamaged : 0) }
+                    }
                     if action.kind == "return" { Toggle("残次品", isOn: $damaged) }
                 }
                 if let error = store.error { Text(error).foregroundStyle(.red) }
@@ -301,7 +458,7 @@ private struct ActionForm: View {
                                "category": category, "unit": unit, "threshold": 2]
         case "attach": body["sku"] = sku
         default:
-            guard let number = Int(quantity), number >= (action.kind == "count" ? 0 : 1), number <= action.limit else {
+            guard let number = Int(quantity), number >= ((action.kind == "count" || action.kind == "receipt") ? 0 : 1), number <= action.limit else {
                 store.error = "请输入有效数量"
                 return
             }
@@ -309,7 +466,20 @@ private struct ActionForm: View {
             body["sku"] = action.product
             body["sale"] = action.sale
             body["note"] = note
+            if action.kind == "recovery" && note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                store.error = "请填写复检或处理说明"
+                return
+            }
             body["expected"] = action.expected
+            if action.kind == "receipt" || action.kind == "count" {
+                guard let damagedCount = Int(damagedQuantity), (0...100_000_000).contains(damagedCount),
+                      action.kind != "receipt" || number > 0 || damagedCount > 0 else {
+                    store.error = "请输入有效的可售和残次数量"
+                    return
+                }
+                body["damagedQty"] = damagedCount
+                if action.kind == "count" { body["expectedDamaged"] = action.expectedDamaged }
+            }
             body["damaged"] = damaged
         }
         if await store.command(body) { dismiss() }
