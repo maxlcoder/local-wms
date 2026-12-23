@@ -25,6 +25,7 @@ type SKU struct {
  Threshold int `json:"threshold"`
 }
 type Event struct {
+ ActorAccountID string `json:"actorAccountId,omitempty"`
  ID string `json:"id"`
  Kind string `json:"kind"`
  SKU string `json:"sku"`
@@ -55,6 +56,7 @@ type State struct {
  Units []string `json:"units"`
 }
 type Command struct {
+ ActorAccountID string `json:"-"`
  ID string `json:"id" binding:"required,max=80"`
  Kind string `json:"kind" binding:"required"`
  Warehouse string `json:"warehouse"`
@@ -105,7 +107,9 @@ func apply(state *State, command Command) error {
  if selected.Archived && (command.Kind == "attach" || command.Kind == "receipt") { return invalid("该规格已移除") }
  before, attached := warehouse.Stock[command.SKU]
  if command.Kind == "attach" {
-  if _, exists := warehouseSpec(warehouse,*selected); !exists { syncWarehouse(warehouse,[]SKU{*selected},false,true) }
+  if _, exists := warehouseSpec(warehouse,*selected); !exists {
+   if err:=syncWarehouse(warehouse,[]SKU{*selected},false,true); err!=nil { return err }
+  }
   if err:=validateWarehouseCodes(warehouse); err!=nil { return err }
   return nil
  }
@@ -147,7 +151,7 @@ func apply(state *State, command Command) error {
  }
  if after < 0 || after > 100000000 || damagedAfter > 100000000 { return invalid("库存余额超出范围") }
  warehouse.Stock[command.SKU] = after
- event := Event{ID:token(), Kind:command.Kind, SKU:command.SKU, Qty:command.Qty, Before:before, After:after, Sale:command.Sale, Note:command.Note, Time:time.Now().UTC()}
+ event := Event{ActorAccountID:command.ActorAccountID, ID:token(), Kind:command.Kind, SKU:command.SKU, Qty:command.Qty, Before:before, After:after, Sale:command.Sale, Note:command.Note, Time:time.Now().UTC()}
  if command.DamagedQty != nil || command.Kind == "damaged_return" || command.Kind == "recovery" {
   if warehouse.Damaged == nil { warehouse.Damaged = map[string]int{} }
   warehouse.Damaged[command.SKU] = damagedAfter

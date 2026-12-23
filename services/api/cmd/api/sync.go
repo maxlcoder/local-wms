@@ -36,7 +36,12 @@ func warehouseSpec(w *Warehouse, source SKU) (SKU, bool) {
  return SKU{}, false
 }
 
-func setWarehouseBasics(w *Warehouse, base SKU) {
+func setWarehouseBasics(w *Warehouse, base SKU) error {
+ for id, product := range w.ProductBasics {
+  if id != base.ProductID && strings.TrimSpace(product.Code) == strings.TrimSpace(base.Code) {
+   return errors.New("该仓库已有相同款号")
+  }
+ }
  w.ProductBasics[base.ProductID] = base
  for id, sku := range w.SKUs {
   if sku.ProductID == base.ProductID {
@@ -44,19 +49,20 @@ func setWarehouseBasics(w *Warehouse, base SKU) {
    w.SKUs[id] = sku
   }
  }
+ return nil
 }
 
-func syncWarehouse(w *Warehouse, group []SKU, basic, specs bool) {
+func syncWarehouse(w *Warehouse, group []SKU, basic, specs bool) error {
  base := group[0]
  if w.ProductBasics==nil { w.ProductBasics=map[string]SKU{} }
  if basic {
-  setWarehouseBasics(w,base)
+  if err:=setWarehouseBasics(w,base); err!=nil { return err }
  } else if saved, ok := w.ProductBasics[base.ProductID]; ok {
   base=saved
  } else if specs {
-  w.ProductBasics[base.ProductID]=base
+  if err:=setWarehouseBasics(w,base); err!=nil { return err }
  }
- if !specs { return }
+ if !specs { return nil }
  for _, source := range group {
   target, exists := warehouseSpec(w,source)
   if !exists {
@@ -73,6 +79,7 @@ func syncWarehouse(w *Warehouse, group []SKU, basic, specs bool) {
   }
   w.SKUs[target.ID] = target
  }
+ return nil
 }
 
 func writeSync(c *gin.Context, state *State) bool {
@@ -81,7 +88,7 @@ func writeSync(c *gin.Context, state *State) bool {
  if w==nil { return missing(c) }
  var group []SKU
  for _, p := range products(*state) { if p.ID==c.Param("product") { group=p.SKUs; break } }
- path:=c.FullPath()
+ path:=resourcePath(c)
  if len(group)==0 && (path=="/api/warehouses/:id/products/:product/imports" || path=="/api/warehouses/:id/products/:product/exports") { return missing(c) }
  var err error
  switch path {
@@ -97,12 +104,12 @@ func writeSync(c *gin.Context, state *State) bool {
    break
   }
   base.Code,base.Name,base.Category,base.ProductImage=input.Code,input.Name,input.Category,input.ProductImage
-  setWarehouseBasics(w,base)
+  err=setWarehouseBasics(w,base)
 
  case "/api/warehouses/:id/products/:product/imports":
   var input struct { Basic, Specs bool }
   if !bindResource(c,&input) { return false }
-  if input.Basic || input.Specs { syncWarehouse(w,group,input.Basic,input.Specs) } else { err=errors.New("请选择同步内容") }
+  if input.Basic || input.Specs { err=syncWarehouse(w,group,input.Basic,input.Specs) } else { err=errors.New("请选择同步内容") }
  case "/api/warehouses/:id/products/:product/skus","/api/warehouses/:id/products/:product/skus/:sku":
   var body struct { Spec, Unit, SKUCode, Barcode string }
   if !bindResource(c,&body) { return false }

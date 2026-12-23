@@ -34,8 +34,11 @@ func missing(c *gin.Context) bool {
 
 func readResource(c *gin.Context, state State) {
  id:=c.Param("id")
- switch c.FullPath() {
- case "/api/inventory": c.JSON(200,state)
+ switch resourcePath(c) {
+ case "/api/inventory":
+  grants,_:=c.Get("warehouseGrants")
+  permissions,_:=grants.(map[string]spaceGrant)
+  respondInventory(c,200,state,permissions)
  case "/api/categories": c.JSON(200,state.Categories)
  case "/api/units": c.JSON(200,state.Units)
  case "/api/warehouses": c.JSON(200,state.Warehouses)
@@ -43,7 +46,7 @@ func readResource(c *gin.Context, state State) {
  case "/api/products/:id","/api/products/:id/skus":
   for _, p:=range products(state) {
    if p.ID!=id { continue }
-   if c.FullPath()=="/api/products/:id" { c.JSON(200,p) } else { c.JSON(200,p.SKUs) }
+   if resourcePath(c)=="/api/products/:id" { c.JSON(200,p) } else { c.JSON(200,p.SKUs) }
    return
   }
   missing(c)
@@ -53,7 +56,7 @@ func readResource(c *gin.Context, state State) {
  default:
   for _, w:=range state.Warehouses {
    if w.ID!=id { continue }
-   switch c.FullPath() {
+   switch resourcePath(c) {
    case "/api/warehouses/:id/stock": c.JSON(200,gin.H{"stock":w.Stock,"damaged":w.Damaged})
    case "/api/warehouses/:id/movements": c.JSON(200,w.Events)
    default: c.JSON(200,w)
@@ -73,7 +76,7 @@ func bindResource(c *gin.Context, target any) bool {
 }
 
 func writeResource(c *gin.Context,state *State) bool {
- path:=c.FullPath()
+ path:=resourcePath(c)
  switch path {
  case "/api/warehouses/:id/products/:product","/api/warehouses/:id/products/:product/imports","/api/warehouses/:id/products/:product/exports","/api/warehouses/:id/products/:product/skus","/api/warehouses/:id/products/:product/skus/:sku":
   return writeSync(c,state)
@@ -112,6 +115,7 @@ func writeResource(c *gin.Context,state *State) bool {
  default: return missing(c)
  }
  cmd.Warehouse=c.Param("id")
+ cmd.ActorAccountID=c.GetString("account")
  if err:=apply(state,cmd);err!=nil { c.JSON(400,gin.H{"error":err.Error()});return false }
  return true
 }
@@ -122,7 +126,7 @@ func writeProduct(c *gin.Context,state *State) bool {
   CatalogEdit
   Warehouse string `json:"warehouse"`
  }
- path,id:=c.FullPath(),c.Param("id")
+ path,id:=resourcePath(c),c.Param("id")
  var edit CatalogEdit
  if path=="/api/products" || (path=="/api/products/:id" && c.Request.Method=="PUT") {
   if !bindResource(c,&input) { return false }

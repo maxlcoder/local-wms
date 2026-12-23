@@ -1,8 +1,9 @@
+import Spaces, {canOperate, exportWarehouse} from '../shared/Spaces';
 import {CaptchaImage,useCaptcha} from '@local-wms/shared/captcha';
 import {damagedTotal} from '@local-wms/shared/damaged-stock';
 import WarehouseSync from '@local-wms/shared/warehouse-sync';
 import ProductLibrary from '@local-wms/shared/library';
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   Button, Card, Empty, Form, Input, List, NavBar, NoticeBar,
   Popup, SearchBar, Selector, Space, Tabs, Tag
@@ -115,7 +116,14 @@ function buildCommand(command, values) {
 export default function MobileApp() {
   const [library,setLibrary] = useState(false);
   const [session, setSession] = useState(() => JSON.parse(sessionStorage.getItem(sessionKey) || 'null'));
-  const [state, setState] = useState(null);
+  const [space,setSpace] = useState(session?.spaceId ?? '');
+  const client = session ? {token:session.token,space} : null;
+  const [state, updateState] = useState(null);
+  const generation = useRef(0);
+  const currentGeneration = generation.current;
+  function setState(value) {
+    if (generation.current === currentGeneration) updateState(value);
+  }
   const [warehouseId, setWarehouseId] = useState('');
   const [switching, setSwitching] = useState(false);
   const [command, setCommand] = useState(null);
@@ -123,6 +131,7 @@ export default function MobileApp() {
   const [tab, setTab] = useState('stock');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const owner = !state?.grants;
   const warehouse = state?.warehouses.find(w => w.id === warehouseId) ?? state?.warehouses[0];
   const stock = warehouse ? Object.values(warehouse.skus ?? {}).filter(p =>
     !p.archived || warehouse.stock[p.id] > 0 || warehouse.damaged[p.id] > 0
@@ -133,8 +142,10 @@ export default function MobileApp() {
     if (value) sessionStorage.setItem(sessionKey,JSON.stringify(value));
     else sessionStorage.removeItem(sessionKey);
     setSession(value);
+    ++generation.current;
+    setSpace(value?.spaceId ?? '');
     setLibrary(false);
-    setState(null);
+    updateState(null);
     setWarehouseId('');
     setSwitching(false);
     setCommand(null);
@@ -148,14 +159,37 @@ export default function MobileApp() {
     try { await operation(); }
     catch (failure) {
       if (failure.status === 401 && session) updateSession(null);
+      if (state?.grants && [403,404].includes(failure.status)) {
+        setCommand(null);
+        setState(null);
+        try {
+          setState(await api('inventory',client));
+        } catch (refreshFailure) {
+          if (refreshFailure.status === 401) updateSession(null);
+          if (refreshFailure.status === 404) switchSpace(session.spaceId ?? '');
+        }
+      }
       setError(failure.message);
     } finally { setBusy(false); }
+  }
+
+  function switchSpace(id) {
+    ++generation.current;
+    setSpace(id);
+    updateState(null);
+    setLibrary(false);
+    setQuery('');
+    setError('');
+    setWarehouseId('');
+    setCommand(null);
+    setSwitching(false);
+    setTab('stock');
   }
 
   useEffect(() => {
     if (!session) return;
     let cancelled = false;
-    api('inventory',session.token).then(data => {
+    api('inventory',client).then(data => {
       if (!cancelled) setState(data);
     }).catch(failure => {
       if (cancelled) return;
@@ -163,7 +197,7 @@ export default function MobileApp() {
       setError(failure.message);
     });
     return () => { cancelled = true; };
-  },[session]);
+  },[session,space]);
 
   function open(kind, record) {
     setError('');
@@ -172,7 +206,7 @@ export default function MobileApp() {
 
   function submit(values) {
     return run(async () => {
-      const result = await saveResource(session.token,buildCommand(command,values));
+      const result = await saveResource(client,buildCommand(command,values));
       setState(result);
       if (command.kind === 'warehouse') {
         const created = result.warehouses.find(w => w.name === values.name.trim());
@@ -194,17 +228,19 @@ export default function MobileApp() {
     </NavBar>
     <main className="mobile-main">
       {!command && feedback}
+      {session && <Spaces key={session.token} session={session} space={space} disabled={busy || !!command || !!state && (library || switching)} onChange={switchSpace} manageMembers warehouses={state?.warehouses}/>}
       {!session ? <Login busy={busy} submit={(register,values) =>
         run(async () => updateSession(await api(register ? 'accounts' : 'sessions',null,values)))}/>
       : !state ? <p role="status">{error ? '暂时无法读取库存' : '正在读取库存…'}</p> : <>
         <div className="mobile-heading"><h1>{library ? "商品库" : "库存工作台"}</h1>
-          {!library && <Space><Button size="small" onClick={()=>setLibrary(true)}>商品库</Button>
+          {owner && !library && <Space><Button size="small" onClick={()=>setLibrary(true)}>商品库</Button>
             <Button color="primary" size="small" onClick={() => open('warehouse')}>创建仓库</Button></Space>}
         </div>
-        {library ? <ProductLibrary initialWarehouse={warehouse?.id} state={state} token={session.token} onChange={setState} open={open} onBack={()=>setLibrary(false)}/> : warehouse ? <>
+        {library ? <ProductLibrary initialWarehouse={warehouse?.id} state={state} token={client} onChange={setState} open={open} onBack={()=>setLibrary(false)}/> : warehouse ? <>
           <Card className="warehouse-card" title="当前仓库"
             extra={<Button size="mini" onClick={() => setSwitching(true)}>切换</Button>}>
             <strong>{warehouse.name}</strong> <Tag>{warehouse.type}</Tag>
+            {space && (owner || state.grants[warehouse.id]?.canExport) && <Button size="mini" disabled={busy} onClick={()=>run(()=>exportWarehouse(client,warehouse.id))}>导出仓库</Button>}
             <div className="mobile-summary">
               <span><strong>{stock.length}</strong> 个规格</span>
               <span><strong>{stock.filter(p => warehouse.stock[p.id] <= p.threshold).length}</strong> 个缺货或低库存</span>
@@ -215,10 +251,10 @@ export default function MobileApp() {
             <Tabs.Tab title="库存流水" key="history"/>
           </Tabs>
           {tab === 'stock' ? <>
-            <Space wrap className="stock-actions">
+            {owner && <Space wrap className="stock-actions">
               <Button size="small" onClick={() => open('product')}>新建商品</Button>
               <Button size="small" onClick={()=>setLibrary(true)}>从商品库添加</Button>
-            </Space>
+            </Space>}
             <SearchBar value={query} onChange={setQuery} placeholder="搜索商品、款号、规格或条码"/>
             {found.length ? <List className="mobile-list">{found.map(p => {
               const balance = warehouse.stock[p.id];
@@ -227,22 +263,22 @@ export default function MobileApp() {
                 <strong>{p.name}{p.archived ? " · 已移除" : ""}</strong>
                 <div className="mobile-meta">{p.code} · {p.spec} · {p.category}{p.skuCode && " · SKU "+p.skuCode}</div>
                 <div>规格残次 {warehouse.damaged?.[p.id] ?? 0} {p.unit} · 本仓整款残次 {damagedTotal([warehouse],p)}</div>
-                <Space wrap className="item-actions">{[...(p.archived ? ['sale','count'] : ['receipt','sale','count']), ...(warehouse.damaged?.[p.id] > 0 ? ['recovery'] : [])].map(kind =>
+                <Space wrap className="item-actions">{[...(p.archived ? ['sale','count'] : ['receipt','sale','count']), ...(warehouse.damaged?.[p.id] > 0 ? ['recovery'] : [])].filter(kind=>canOperate(state,warehouse,kind)).map(kind =>
                   <Button size="mini" key={kind} onClick={() => open(kind,{...p,balance,damagedBalance:warehouse.damaged?.[p.id] ?? 0})}>{actions[kind]}</Button>)}
-                  {p.productId &&
-                    <WarehouseSync token={session.token} warehouse={warehouse} product={p} units={state.units} categories={state.categories} canExport={state.products.some(item=>!item.archived && item.productId===p.productId)} onChange={setState}/>}</Space>
+                  {owner && p.productId &&
+                    <WarehouseSync token={client} warehouse={warehouse} product={p} units={state.units} categories={state.categories} canExport={state.products.some(item=>!item.archived && item.productId===p.productId)} onChange={setState}/>}</Space>
               </List.Item>;
             })}</List> : <Empty description={query ? '没有匹配的商品规格' : '当前仓库还没有商品'}/>}
           </> : warehouse.events.length ? <List className="mobile-list">{[...warehouse.events].reverse().map(event => {
             const product = warehouse.skus?.[event.sku] ?? state.products.find(p => p.id === event.sku);
-            return <List.Item key={event.id} extra={event.kind === 'sale' && event.returned < event.qty &&
+            return <List.Item key={event.id} extra={event.kind === 'sale' && event.returned < event.qty && canOperate(state,warehouse,'return') &&
               <Button size="mini" onClick={() => open('return',event)}>退货</Button>}>
               <strong>{actions[event.kind]} · {product?.name} · {product?.spec}</strong>
               <div className="mobile-meta">数量 {event.qty} · 可售 {event.before} → {event.after}{event.damagedAfter != null && <> · 残次 {event.damagedBefore} → {event.damagedAfter}</>}</div>
               <div className="mobile-meta">{new Date(event.time).toLocaleString('zh-CN')}{event.note ? ' · ' + event.note : ''}</div>
             </List.Item>;
           })}</List> : <Empty description="暂无库存流水"/>}
-        </> : <Empty description="创建第一个仓库后开始管理库存"/>}
+        </> : <Empty description={owner ? "创建第一个仓库后开始管理库存" : "暂无已授权的仓库"}/>}
       </>}
     </main>
     <Popup visible={switching} onMaskClick={() => setSwitching(false)} bodyClassName="mobile-sheet">
@@ -262,7 +298,7 @@ export default function MobileApp() {
           submit={async body => {
             let success = false;
             await run(async () => {
-              setState(await saveResource(session.token,{...body,id:commandId(),warehouse:command.warehouse?.id},state));
+              setState(await saveResource(client,{...body,id:commandId(),warehouse:command.warehouse?.id},state));
               if (body.kind === 'catalog') setCommand(null);
               success = true;
             });

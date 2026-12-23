@@ -1,4 +1,8 @@
 export async function api(path, token, body, method = body === undefined ? 'GET' : 'POST', key) {
+  if (typeof token === 'object' && token !== null) {
+    if (token.space) path = 'spaces/' + encodeURIComponent(token.space) + '/' + path;
+    token = token.token;
+  }
   const response = await fetch('/api/' + path, {
     method,
     headers:{

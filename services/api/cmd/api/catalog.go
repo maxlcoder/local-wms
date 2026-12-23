@@ -133,7 +133,9 @@ func (s *State) editCatalog(warehouse *Warehouse, edit CatalogEdit) error {
   if fresh { p.ID = token() }
   p.ProductID = productID
   p.Code,p.Name,p.Category,p.ProductImage,p.Archived = edit.Code,edit.Name,edit.Category,edit.Image,false
-  if fresh && warehouse!=nil { syncWarehouse(warehouse,[]SKU{p},false,true) }
+  if fresh && warehouse!=nil {
+   if err:=syncWarehouse(warehouse,[]SKU{p},false,true); err!=nil { return err }
+  }
   kept = append(kept,p)
  }
  if warehouse!=nil { if err:=validateWarehouseCodes(warehouse); err!=nil { return err } }

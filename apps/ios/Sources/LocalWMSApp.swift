@@ -6,6 +6,36 @@ private struct Failure: Decodable { let error: String }
 private struct Inventory: Decodable {
     var warehouses: [Warehouse] = []
     var products: [Product] = []
+    var grants: [String: WarehouseGrant]?
+}
+private struct WarehouseGrant: Decodable {
+    let warehouseId: String
+    let role: String
+    let canExport: Bool
+    let canRecover: Bool
+}
+private struct SpaceMember: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let grants: [WarehouseGrant]
+}
+private struct SentInvitation: Decodable, Identifiable {
+    let id: String
+    let name: String
+}
+private struct Space: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let owned: Bool
+}
+private struct Invitation: Decodable, Identifiable {
+    let id: String
+    let spaceId: String
+    let name: String
+}
+private struct ExportFile: Identifiable {
+    let url: URL
+    var id: URL { url }
 }
 private struct Warehouse: Decodable, Identifiable {
     let id: String
@@ -59,11 +89,40 @@ private struct APIError: LocalizedError {
     @Published var session: Session?
     @Published var captcha: Captcha?
     @Published var inventory = Inventory()
+    @Published var spaces: [Space] = []
+    @Published var invitations: [Invitation] = []
+    @Published var members: [SpaceMember] = []
+    @Published var sentInvitations: [SentInvitation] = []
+    @Published var currentSpace = ""
+    @Published var exportFile: ExportFile?
     @Published var error: String?
     @Published var busy = false
     var server = "http://localhost:8080"
 
+    var ownsSpace: Bool { spaces.first { $0.id == currentSpace }?.owned == true }
+
+    func allows(_ kind: String, warehouse: String) -> Bool {
+        if ownsSpace { return true }
+        guard let grant = inventory.grants?[warehouse] else { return false }
+        switch kind {
+        case "receipt", "sale", "return": return grant.role == "operator"
+        case "count": return grant.role == "counter"
+        case "recovery": return grant.canRecover
+        case "export": return grant.canExport
+        default: return false
+        }
+    }
+
+    private func scoped(_ path: String) -> String {
+        "spaces/" + currentSpace + "/" + path
+    }
+
     private func request<T: Decodable>(_ path: String, body: [String: Any]? = nil, method: String? = nil, key: String? = nil) async throws -> T {
+        let data = try await requestData(path, body: body, method: method, key: key)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func requestData(_ path: String, body: [String: Any]? = nil, method: String? = nil, key: String? = nil) async throws -> Data {
         guard let url = URL(string: server.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/" + path),
               ["http", "https"].contains(url.scheme ?? ""), url.host != nil else {
             throw APIError(message: "请输入有效的服务地址")
@@ -74,7 +133,7 @@ private struct APIError: LocalizedError {
         if let body {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
         }
         if let method { request.httpMethod = method }
         if let key { request.setValue(key, forHTTPHeaderField: "Idempotency-Key") }
@@ -82,7 +141,7 @@ private struct APIError: LocalizedError {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw APIError(message: (try? JSONDecoder().decode(Failure.self, from: data).error) ?? "服务请求失败")
         }
-        return try JSONDecoder().decode(T.self, from: data)
+        return data
     }
 
     private func perform(_ operation: () async throws -> Void) async -> Bool {
@@ -103,14 +162,70 @@ private struct APIError: LocalizedError {
         captcha = nil
         await perform {
             session = try await request(register ? "accounts" : "sessions", body: ["name": name, "password": password, "captchaId": challenge.id, "captchaAnswer": answer])
-            do { inventory = try await request("inventory") }
+            do {
+                spaces = try await request("spaces")
+                invitations = try await request("invitations")
+                currentSpace = spaces.first(where: { $0.owned })?.id ?? ""
+                inventory = try await request(scoped("inventory"))
+            }
             catch { session = nil; throw error }
         }
         if session == nil { await refreshCaptcha() }
     }
 
     func refresh() async {
-        await perform { inventory = try await request("inventory") }
+        await perform {
+            inventory = Inventory()
+            spaces = try await request("spaces")
+            invitations = try await request("invitations")
+            if !spaces.contains(where: { $0.id == currentSpace }) {
+                currentSpace = spaces.first(where: { $0.owned })?.id ?? ""
+            }
+            inventory = try await request(scoped("inventory"))
+        }
+    }
+
+    func switchSpace(_ id: String) async {
+        await perform {
+            currentSpace = id
+            inventory = Inventory()
+            inventory = try await request(scoped("inventory"))
+        }
+    }
+
+    func accept(_ invitation: Invitation) async {
+        await perform {
+            _ = try await requestData("spaces/" + invitation.spaceId + "/invitations/" + invitation.id + "/acceptance", method: "PUT")
+            spaces = try await request("spaces")
+            invitations = try await request("invitations")
+        }
+    }
+
+    private func loadMembers() async throws {
+        members = try await request(scoped("members"))
+        sentInvitations = try await request(scoped("invitations"))
+    }
+
+    func refreshMembers() async {
+        guard ownsSpace else { return }
+        _ = await perform { try await loadMembers() }
+    }
+
+    func changeMembership(_ path: String, method: String, body: [String: Any]? = nil) async -> Bool {
+        guard ownsSpace else { return false }
+        return await perform {
+            _ = try await requestData(scoped(path), body: body, method: method)
+            try await loadMembers()
+        }
+    }
+
+    func export(_ warehouse: String) async {
+        await perform {
+            let data = try await requestData(scoped("warehouses/" + warehouse + "/exports"))
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("warehouse-" + UUID().uuidString + ".json")
+            try data.write(to: url, options: .atomic)
+            exportFile = ExportFile(url: url)
+        }
     }
 
     func command(_ body: [String: Any]) async -> Bool {
@@ -122,10 +237,10 @@ private struct APIError: LocalizedError {
             let base = "warehouses/" + warehouse + "/"
             switch kind {
             case "warehouse":
-                inventory = try await request("warehouses", body: fields, key: key)
+                inventory = try await request(scoped("warehouses"), body: fields, key: key)
             case "attach":
                 guard let sku = fields["sku"] as? String, !sku.isEmpty else { throw APIError(message: "请选择规格") }
-                inventory = try await request(base + "skus/" + sku, method: "PUT", key: key)
+                inventory = try await request(scoped(base + "skus/" + sku), method: "PUT", key: key)
             case "product":
                 guard var product = fields["product"] as? [String: Any], let code = product["code"] as? String else {
                     throw APIError(message: "缺少商品资料")
@@ -133,15 +248,15 @@ private struct APIError: LocalizedError {
                 product["warehouse"] = warehouse
                 if let existing = inventory.products.first(where: { $0.code == code && $0.archived != true }),
                    let productId = existing.productId {
-                    inventory = try await request("products/" + productId + "/skus", body: product, key: key)
+                    inventory = try await request(scoped("products/" + productId + "/skus"), body: product, key: key)
                 } else {
                     product["skus"] = [product]
-                    inventory = try await request("products", body: product, key: key)
+                    inventory = try await request(scoped("products"), body: product, key: key)
                 }
             default:
                 let paths = ["receipt":"receipts", "sale":"sales", "return":"returns", "count":"counts", "recovery":"recoveries"]
                 guard let path = paths[kind] else { throw APIError(message: "未知库存操作") }
-                inventory = try await request(base + path, body: fields, key: key)
+                inventory = try await request(scoped(base + path), body: fields, key: key)
             }
         }
     }
@@ -158,6 +273,11 @@ private struct APIError: LocalizedError {
             }
             self.session = nil
             inventory = Inventory()
+            spaces = []
+            invitations = []
+            members = []
+            sentInvitations = []
+            currentSpace = ""
         }
     }
 }
@@ -210,6 +330,12 @@ private struct Home: View {
                 }
             }
             .sheet(item: $action) { action in ActionForm(action: action, store: store) }
+            .sheet(item: $store.exportFile) { file in
+                VStack {
+                    ShareLink(item: file.url) { Label("分享仓库导出文件", systemImage: "square.and.arrow.up") }
+                    Button("关闭") { store.exportFile = nil }
+                }.padding().onDisappear { try? FileManager.default.removeItem(at: file.url) }
+            }
             .alert("操作提示", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
                 Button("确定", role: .cancel) { store.error = nil }
             } message: { Text(store.error ?? "") }
@@ -259,8 +385,24 @@ private struct Home: View {
 
     private var stock: some View {
         List {
-            NavigationLink("商品库") {
-                ProductLibrary(store: store, action: $action)
+            Section("空间") {
+                Picker("当前空间", selection: Binding(get: { store.currentSpace }, set: { id in
+                    selected = ""
+                    query = ""
+                    Task { await store.switchSpace(id) }
+                })) {
+                    ForEach(store.spaces) { space in
+                        Text(space.owned ? "我的空间" : space.name + "的空间").tag(space.id)
+                    }
+                }.disabled(store.busy)
+                ForEach(store.invitations) { invitation in
+                    Button("接受来自" + invitation.name + "的邀请") { Task { await store.accept(invitation) } }
+                        .disabled(store.busy)
+                }
+            }
+            if store.ownsSpace {
+                NavigationLink("商品库") { ProductLibrary(store: store, action: $action) }
+                NavigationLink("成员与授权") { MemberManagement(store: store) }
             }
             Section("仓库") {
                 if let warehouse {
@@ -268,11 +410,15 @@ private struct Home: View {
                         ForEach(store.inventory.warehouses) { item in Text(item.name + " · " + item.type).tag(item.id) }
                     }
                 }
-                Button("创建仓库") { action = Action(kind: "warehouse") }
+                if store.ownsSpace { Button("创建仓库") { action = Action(kind: "warehouse") } }
+                if let warehouse, store.allows("export", warehouse: warehouse.id) {
+                    Button("导出仓库") { Task { await store.export(warehouse.id) } }.disabled(store.busy)
+                }
+                if warehouse == nil && !store.ownsSpace { Text("暂无已授权的仓库") }
             }
             if let warehouse {
                 Section("商品库存") {
-                    Button("从商品库添加") { action = Action(kind: "attach", warehouse: warehouse.id) }
+                    if store.ownsSpace { Button("从商品库添加") { action = Action(kind: "attach", warehouse: warehouse.id) } }
                     ForEach((warehouse.skus.map { Array($0.values) } ?? store.inventory.products).sorted { $0.id < $1.id }.filter { product in
                         warehouse.stock[product.id] != nil && (query.isEmpty ||
                             [product.name, product.code, product.spec, product.barcode].contains { $0.localizedCaseInsensitiveContains(query) })
@@ -290,7 +436,7 @@ private struct Home: View {
                             if let before = event.damagedBefore, let after = event.damagedAfter {
                                 Text("残次 \(before) → \(after)").foregroundStyle(.secondary)
                             }
-                            if event.kind == "sale" && event.qty > event.returned {
+                            if event.kind == "sale" && event.qty > event.returned && store.allows("return", warehouse: warehouse.id) {
                                 Button("退货") {
                                     action = Action(kind: "return", warehouse: warehouse.id, product: event.sku,
                                                     sale: event.id, limit: event.qty - event.returned)
@@ -314,12 +460,105 @@ private struct Home: View {
             HStack {
                 let damagedCount = warehouse.damaged?[product.id] ?? 0
                 let operations = product.archived == true ? ["sale", "count"] : ["receipt", "sale", "count"]
-                ForEach(operations + (damagedCount > 0 ? ["recovery"] : []), id: \.self) { kind in
+                ForEach((operations + (damagedCount > 0 ? ["recovery"] : [])).filter { store.allows($0, warehouse: warehouse.id) }, id: \.self) { kind in
                     let operation = Action(kind: kind, warehouse: warehouse.id, product: product.id, expected: quantity, expectedDamaged: damagedCount, limit: kind == "recovery" ? damagedCount : 100_000_000)
                     Button(operation.title) { action = operation }
                 }
             }.buttonStyle(.borderless)
         }
+    }
+}
+
+private struct MemberManagement: View {
+    @ObservedObject var store: InventoryStore
+    @State private var target = ""
+    @State private var name = ""
+    @State private var warehouseId = ""
+    @State private var role = "viewer"
+    @State private var canExport = false
+    @State private var canRecover = false
+    @State private var confirmingRemoval = false
+
+    private var member: SpaceMember? { store.members.first { $0.id == target } }
+    private var grant: WarehouseGrant? { member?.grants.first { $0.warehouseId == warehouseId } }
+    private var grantPath: String { "warehouses/" + warehouseId + "/grants/" + target }
+    private var grantBody: [String: Any] {
+        ["warehouseId": warehouseId, "role": role, "canExport": canExport, "canRecover": canRecover]
+    }
+
+    var body: some View {
+        Form {
+            Section("成员") {
+                Picker("操作对象", selection: $target) {
+                    Text("邀请用户").tag("")
+                    ForEach(store.members) { Text($0.name).tag($0.id) }
+                }
+                if member == nil {
+                    TextField("已注册的账户名称", text: $name)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+            }
+            Section("仓库授权") {
+                Picker("仓库", selection: $warehouseId) {
+                    Text(member == nil ? "暂不授权" : "选择仓库").tag("")
+                    ForEach(store.inventory.warehouses) { Text($0.name).tag($0.id) }
+                }
+                if !warehouseId.isEmpty {
+                    Picker("角色", selection: $role) {
+                        Text("只读").tag("viewer")
+                        Text("出入库员").tag("operator")
+                        Text("盘点员").tag("counter")
+                    }
+                    Toggle("导出", isOn: $canExport)
+                    Toggle("残次转可售", isOn: $canRecover)
+                }
+                if member == nil {
+                    Button("发送邀请") {
+                        let body: [String: Any] = ["name": name, "grants": warehouseId.isEmpty ? [] : [grantBody]]
+                        Task {
+                            if await store.changeMembership("invitations", method: "POST", body: body) {
+                                name = ""
+                                warehouseId = ""
+                            }
+                        }
+                    }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else {
+                    Button("保存授权") {
+                        Task { _ = await store.changeMembership(grantPath, method: "PUT", body: grantBody) }
+                    }.disabled(warehouseId.isEmpty)
+                    Button("撤销仓库授权", role: .destructive) {
+                        Task {
+                            if await store.changeMembership(grantPath, method: "DELETE") { loadGrant() }
+                        }
+                    }.disabled(grant == nil)
+                    Button("移除成员", role: .destructive) { confirmingRemoval = true }
+                }
+            }
+            if !store.sentInvitations.isEmpty {
+                Section("待接受邀请") {
+                    ForEach(store.sentInvitations) { Text($0.name) }
+                }
+            }
+        }
+        .navigationTitle("成员与授权")
+        .disabled(store.busy || !store.ownsSpace)
+        .task { await store.refreshMembers() }
+        .refreshable { await store.refreshMembers() }
+        .onChange(of: target) { _ in warehouseId = ""; loadGrant() }
+        .onChange(of: warehouseId) { _ in loadGrant() }
+        .confirmationDialog("移除该成员并撤销全部仓库授权？", isPresented: $confirmingRemoval, titleVisibility: .visible) {
+            Button("移除成员", role: .destructive) {
+                Task {
+                    if await store.changeMembership("members/" + target, method: "DELETE") { target = "" }
+                }
+            }
+        }
+    }
+
+    private func loadGrant() {
+        role = grant?.role ?? "viewer"
+        canExport = grant?.canExport ?? false
+        canRecover = grant?.canRecover ?? false
     }
 }
 
