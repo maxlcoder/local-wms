@@ -28,7 +28,7 @@ func main() {
  if err != nil { log.Fatal(err) }
  defer db.Close()
  _, err = db.Exec(ctx, `CREATE TABLE IF NOT EXISTS accounts (id text PRIMARY KEY, name text UNIQUE NOT NULL, password bytea NOT NULL, state jsonb NOT NULL DEFAULT '{"warehouses":[],"products":[]}');
- CREATE TABLE IF NOT EXISTS commands (account_id text REFERENCES accounts(id), id text, PRIMARY KEY(account_id,id));`+spaceSchema+platformSchema)
+ CREATE TABLE IF NOT EXISTS commands (account_id text REFERENCES accounts(id), id text, PRIMARY KEY(account_id,id));`+spaceSchema+platformSchema+platformRBACSchema)
  if err != nil { log.Fatal(err) }
  if len(os.Args)>1 {
   if len(os.Args)!=3 || os.Args[1]!="platform-admin" {log.Fatal("用法：/wms platform-admin <名称>")}
@@ -134,6 +134,7 @@ func main() {
   c.Header("Cache-Control","no-store")
   c.Set("account",account)
   c.Set("session",session)
+  c.Set("sessionVersion",issued)
   c.Next()
  })
  api.DELETE("/sessions/current",func(c *gin.Context) {
@@ -141,6 +142,7 @@ func main() {
   c.Status(204)
  })
  registerSpaceRoutes(api,db)
+ registerProfileRoutes(api,db,cache)
  scoped := api.Group("/spaces/:spaceId")
  read := func(c *gin.Context) {
   ctx:=c.Request.Context()

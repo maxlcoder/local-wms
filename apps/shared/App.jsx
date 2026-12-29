@@ -1,4 +1,5 @@
-import Spaces, {canOperate, exportWarehouse} from './Spaces';
+import AccountTools from './AccountTools';
+import Spaces, {canOperate, exportWarehouse, useMemberPage} from './Spaces';
 import {CaptchaImage,useCaptcha} from './Captcha.jsx';
 import {damagedTotal} from './damagedStock.js';
 import WarehouseSync from './WarehouseSync.jsx';
@@ -7,6 +8,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {Alert, Button, Card, ConfigProvider, Form, Input, InputNumber, Modal, Select, Space, Table, Tabs, Tag} from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import 'antd/dist/reset.css';
+import './workspaceTheme.css';
 import './style.css';
 import {api, saveResource} from './api.js';
 import CatalogEditor from './CatalogEditor.jsx';
@@ -38,6 +40,8 @@ function AuthForm({action,authenticate,busy}) {
 export default function App() {
   const [library,setLibrary] = useState(false);
   const [session, setSession] = useState(() => JSON.parse(sessionStorage.getItem('wms-session') || 'null'));
+  const memberPage = useMemberPage();
+  const [spaceRevision,setSpaceRevision] = useState(0);
   const [space,setSpace] = useState(session?.spaceId ?? '');
   const client = session ? {token:session.token,space} : null;
   const [state, updateState] = useState(null);
@@ -133,7 +137,10 @@ export default function App() {
   }
 
   const columns = [
-    {title:'商品',render:(_,p) => <>{(p.image || p.productImage) && <img className="catalog-thumbnail" src={p.image || p.productImage} alt={p.name}/>}<strong>{p.name}{p.archived ? " · 已移除" : ""}</strong><div className="secondary">{p.code} · {p.spec} · {p.category}{p.skuCode && " · SKU "+p.skuCode}</div></>},
+    {title:'商品',render:(_,p) => <div className="stock-identity">
+      {(p.image || p.productImage) && <img className="catalog-thumbnail" src={p.image || p.productImage} alt="" loading="lazy"/>}
+      <div><strong>{p.name}{p.archived ? " · 已移除" : ""}</strong><small>{p.code} · {p.spec} · {p.category}{p.skuCode && " · SKU "+p.skuCode}</small></div>
+    </div>},
     {title:'残次品',render:(_,p) => <><Tag>规格 {warehouse.damaged?.[p.id] ?? 0} {p.unit}</Tag>
       <div className="secondary">本仓整款 {damagedTotal([warehouse],p)}</div></>},
     {title:'可售',render:(_,p) => <Tag color={warehouse.stock[p.id] <= p.threshold ? 'volcano' : 'green'}>{warehouse.stock[p.id]} {p.unit}</Tag>},
@@ -155,13 +162,12 @@ export default function App() {
   const select = (name,label,values) => <Form.Item name={name} label={label} rules={required}><Select options={choices(values)}/></Form.Item>;
   const kind = dialog?.kind;
 
-  return <ConfigProvider locale={zhCN} theme={{token:{colorPrimary:'#854054',borderRadius:10}}}>
-    <header><strong>衣仓</strong><span>{label}</span>{session && <Button size="small" disabled={busy} onClick={async()=> {
-      try { await api('sessions/current',session.token,undefined,'DELETE'); changeSession(null); }
-      catch(e) { if(e.status===401) changeSession(null); else setError(e.message); }
-    }}>退出</Button>}</header>
+  return <ConfigProvider locale={zhCN} theme={{token:{colorPrimary:'#854054',borderRadius:9,borderRadiusLG:14,colorBorderSecondary:'#ece4e6',colorText:'#30252b',colorTextSecondary:'#736671'}}}>
+    <header><strong>衣仓</strong><span>{label}</span>{session && <AccountTools key={session.token} session={session} disabled={busy || !!dialog}
+      onAccepted={()=>setSpaceRevision(n=>n+1)} onSignedOut={message=>{changeSession(null);setError(message ?? '');}}/>}</header>
     <main className="pc">
-      {session && <Spaces key={session.token} session={session} space={space} disabled={busy || !!dialog || library} onChange={switchSpace} manageMembers showAudit warehouses={state?.warehouses}/>}
+      {session && <Spaces key={session.token+spaceRevision} session={session} space={space} disabled={busy || !!dialog || library} onChange={switchSpace} memberPage={memberPage} showAudit warehouses={state?.warehouses}/>}
+      <div hidden={!!session && memberPage}>
       {error && !dialog && <Alert type="error" showIcon message={error}/>}
       {!session ? <Card className="login"><h1>{label}</h1><Tabs items={[
         {key:'login',label:'登录',children:<AuthForm action="login" authenticate={authenticate} busy={busy}/>},
@@ -169,14 +175,14 @@ export default function App() {
       ]}/></Card> : !state ? <p>正在读取库存…</p> : <>
         <div className="heading"><div><span className="secondary">{session.name}</span><h1>{library ? '商品库' : label}</h1></div>{owner && !library && <Space><Button onClick={()=>setLibrary(true)}>商品库</Button><Button type="primary" onClick={()=>open('warehouse')}>创建仓库</Button></Space>}</div>
         {library ? <ProductLibrary initialWarehouse={warehouse?.id} state={state} token={client} onChange={setState} open={open} onBack={()=>setLibrary(false)}/> : warehouse ? <>
-          <Card><Space wrap>
+          <Card className="workspace-warehouse"><Space wrap>
             <Select aria-label="当前仓库" value={warehouse.id} options={state.warehouses.map(w=>({value:w.id,label:w.name+' · '+w.type}))} onChange={setWarehouse}/>
             {owner && <Button onClick={()=>setLibrary(true)}>从商品库添加</Button>}
             {space && (owner || state.grants[warehouse.id]?.canExport) && <Button onClick={()=>exportWarehouse(client,warehouse.id).catch(e=>setError(e.message))}>导出仓库</Button>}
           </Space></Card>
           <div className="metrics">{[[stock.length,'商品规格'],[stock.reduce((n,p)=>n+warehouse.stock[p.id],0),'可售库存'],[stock.filter(p=>warehouse.stock[p.id]<=p.threshold).length,'缺货及低库存']].map(([count,text])=><Card key={text}><strong>{count}</strong><div>{text}</div></Card>)}</div>
-          <Card><Tabs items={[
-            {key:'stock',label:'商品库存',children:<><Input.Search aria-label="搜索库存" placeholder="搜索品名、款号、规格或条码" value={query} onChange={e=>setQuery(e.target.value)}/><Table size="middle" rowKey="id" dataSource={shown} columns={columns} pagination={{pageSize:12}}/></>},
+          <Card className="workspace-inventory"><Tabs items={[
+            {key:'stock',label:'商品库存',children:<><Input.Search aria-label="搜索库存" placeholder="搜索品名、款号、规格或条码" value={query} onChange={e=>setQuery(e.target.value)}/><Table size="middle" scroll={{x:680}} rowKey="id" dataSource={shown} columns={columns} pagination={{pageSize:12}}/></>},
             {key:'history',label:'库存流水',children:history},
             ...(owner ? [{key:'warehouses',label:'仓库概览',children:<Table rowKey="id" dataSource={state.warehouses} columns={[
               {title:'仓库',dataIndex:'name'},{title:'类型',dataIndex:'type'},
@@ -186,6 +192,7 @@ export default function App() {
           ]}/></Card>
         </> : <Card>{owner ? "创建第一个仓库后，即可开始管理库存。" : "暂无已授权的仓库"}</Card>}
       </>}
+      </div>
     </main>
     <Modal open={Boolean(dialog)} title={kind==='warehouse'?'创建仓库':kind==='product'?'新建商品':kind==='edit'?'编辑商品':kind==='attach'?'从商品库添加':kinds[kind]} onCancel={()=>{if(!busy) setDialog(null);}} onOk={submit} footer={["product","edit"].includes(kind) ? null : undefined} confirmLoading={busy} afterClose={()=>form.resetFields()}>
       {error && <Alert type="error" message={error}/>}

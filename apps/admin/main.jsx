@@ -5,6 +5,7 @@ import {api} from '@local-wms/shared/api';
 import {CaptchaImage,useCaptcha} from '@local-wms/shared/captcha';
 import 'antd/dist/reset.css';
 import './platform.css';
+import AccessManager from './AccessManager';
 
 const sessionKey = 'wms-platform-session';
 const platform = (path,token,body,method) => api('platform/'+path,token,body,method);
@@ -48,7 +49,7 @@ function Login({onLogin}) {
   </Card>;
 }
 
-const initialData = {accounts:[],spaces:[],audit:[]};
+const initialData = {access:null,accounts:[],spaces:[],audit:[],roles:[],administrators:[],accessAudit:[]};
 
 function PlatformApp() {
   const [session,setSession] = useState(()=>JSON.parse(sessionStorage.getItem(sessionKey) || 'null'));
@@ -66,11 +67,24 @@ function PlatformApp() {
   }
 
   async function load(token) {
-    const [accounts,spaces,audit] = await Promise.all(
-      ['accounts','spaces','audit-events'].map(path=>platform(path,token))
-    );
-    return {accounts,spaces,audit};
+    const access = await platform('sessions/current',token);
+    const routes = [
+      ['accounts','accounts','accounts.read'],
+      ['spaces','spaces','spaces.read'],
+      ['audit','audit-events','audit.read'],
+      ['roles','roles'],
+      ['administrators','administrators'],
+      ['accessAudit','access-audit-events']
+    ];
+    const allowed = routes.filter(([, ,permission])=>access.superAdmin || (permission && access.permissions.includes(permission)));
+    const views = await Promise.all(allowed.map(async ([key,path])=>{
+      try {return [key,await platform(path,token)];}
+      catch (failure) {if (failure.status===403) return [key,[]]; throw failure;}
+    }));
+    return {...initialData,...Object.fromEntries(views),access};
   }
+
+  const can = permission => data.access?.superAdmin || data.access?.permissions?.includes(permission);
 
   function showError(failure) {
     if (failure.status===401) changeSession(null);
@@ -90,15 +104,23 @@ function PlatformApp() {
   async function run(operation) {
     setBusy(true);
     setError('');
-    try {await operation();}
-    catch (failure) {showError(failure);}
+    try {await operation();return true;}
+    catch (failure) {
+      showError(failure);
+      if (failure.status===403 && session) {
+        setData(initialData);
+        try {setData(await load(session.token));}
+        catch (refreshFailure) {showError(refreshFailure);}
+      }
+      return false;
+    }
     finally {setBusy(false);}
   }
 
   const accountColumns = [
     {title:'账号',dataIndex:'name'},
     {title:'状态',dataIndex:'disabled',render:disabled=><Tag color={disabled?'red':'green'}>{disabled?'已停用':'正常'}</Tag>},
-    {title:'操作',render:(_,account)=>{
+    ...(can('accounts.status') ? [{title:'操作',render:(_,account)=>{
       const action = account.disabled ? '恢复' : '停用';
       return <Popconfirm title={action+'账号 '+account.name+'？'}
         description={account.disabled ? '恢复后用户需要重新登录。' : '停用后当前会话失效。'}
@@ -107,7 +129,7 @@ function PlatformApp() {
           setData(previous=>({...previous,accounts:previous.accounts.map(item=>item.id===updated.id?updated:item)}));
           setData(await load(session.token));
         })}><Button size="small" danger={!account.disabled} disabled={busy}>{action}</Button></Popconfirm>;
-    }}
+    }}] : [])
   ];
 
   return <>
@@ -120,21 +142,30 @@ function PlatformApp() {
     <main className="platform-main">
       {error && <Alert type="error" showIcon message={error}/>}
       {!session ? <Login onLogin={next=>{setError('');changeSession(next);}}/> : <Card>
+        <Button disabled={busy} onClick={()=>run(async()=>setData(await load(session.token)))}>刷新</Button>
+        {data.access && !data.access.superAdmin && !data.access.permissions.some(permission=>['accounts.read','spaces.read','audit.read'].includes(permission)) &&
+          <p>暂无可访问的页面，请联系超级管理员分配角色。</p>}
         <Tabs items={[
-          {key:'accounts',label:'账号',children:<>
+          ...(can('accounts.read') ? [{key:'accounts',label:'账号',children:<>
             <Space wrap><Input aria-label="搜索账号" placeholder="搜索账号" value={query} onChange={event=>setQuery(event.target.value)}/>
-              <Button disabled={busy} onClick={()=>run(async()=>setData(await load(session.token)))}>刷新</Button></Space>
+            </Space>
             <Table rowKey="id" loading={busy} columns={accountColumns} dataSource={data.accounts.filter(account=>account.name.toLowerCase().includes(query.trim().toLowerCase()))}/>
-          </>},
-          {key:'spaces',label:'空间',children:<Table rowKey="id" loading={busy} dataSource={data.spaces} columns={[
+          </>}] : []),
+          ...(can('spaces.read') ? [{key:'spaces',label:'空间',children:<Table rowKey="id" loading={busy} dataSource={data.spaces} columns={[
             {title:'所有者',dataIndex:'ownerName'},{title:'空间 ID',dataIndex:'id',responsive:['md']},
             {title:'仓库数',dataIndex:'warehouseCount'},{title:'成员数',dataIndex:'memberCount'}
-          ]}/>},
-          {key:'audit',label:'平台审计',children:<Table rowKey="id" loading={busy} dataSource={data.audit} columns={[
+          ]}/>}]: []),
+          ...(can('audit.read') ? [{key:'audit',label:'平台审计',children:<Table rowKey="id" loading={busy} dataSource={data.audit} columns={[
             {title:'管理员',dataIndex:'adminName'},{title:'账号',dataIndex:'accountName'},
             {title:'动作',dataIndex:'disabled',render:disabled=>disabled?'停用':'恢复'},
             {title:'时间',dataIndex:'time',render:time=>new Date(time).toLocaleString('zh-CN')}
-          ]}/>}
+          ]}/>}]: []),
+          ...(data.access?.superAdmin ? [{key:'access',label:'权限设置',children:<AccessManager
+            roles={data.roles} administrators={data.administrators} audit={data.accessAudit} busy={busy}
+            write={(path,body,method)=>run(async()=>{
+              await platform(path,session.token,body,method);
+              setData(await load(session.token));
+            })}/>}] : [])
         ]}/>
       </Card>}
     </main>

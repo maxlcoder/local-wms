@@ -6,3 +6,7 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 apps/ios/LocalWMS.xcodeproj/
+
+graphify-out/*
+!graphify-out/graph.json
+!graphify-out/GRAPH_REPORT.md

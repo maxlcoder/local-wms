@@ -45,7 +45,7 @@ func createPlatformAdmin(ctx context.Context, db *pgxpool.Pool, name string) err
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(ctx, "INSERT INTO platform_admins(id,name,password) VALUES($1,$2,$3)", token(), name, hash)
+	_, err = db.Exec(ctx, "INSERT INTO platform_admins(id,name,password,super_admin) VALUES($1,$2,$3,true)", token(), name, hash)
 	return err
 }
 
@@ -129,7 +129,7 @@ func registerPlatformRoutes(router *gin.Engine, db *pgxpool.Pool, cache *redis.C
 		c.Header("Cache-Control", "no-store")
 		c.Set("platformAdmin", admin)
 		c.Set("platformSession", session)
-		c.Next()
+		if loadPlatformAccess(c,db,admin) {c.Next()}
 	})
 	secured.DELETE("/sessions/current", func(c *gin.Context) {
 		if cache.Del(c.Request.Context(), "platform-session:"+c.GetString("platformSession")).Err() != nil {
@@ -138,22 +138,23 @@ func registerPlatformRoutes(router *gin.Engine, db *pgxpool.Pool, cache *redis.C
 		}
 		c.Status(204)
 	})
-	secured.GET("/accounts", func(c *gin.Context) {
+	registerPlatformAccessRoutes(secured,db)
+	secured.GET("/accounts", requirePlatformPermission("accounts.read"), func(c *gin.Context) {
 		listSpaceRows(c, db, `SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'name',name,'disabled',disabled) ORDER BY name),'[]') FROM accounts`)
 	})
-	secured.GET("/spaces", func(c *gin.Context) {
+	secured.GET("/spaces", requirePlatformPermission("spaces.read"), func(c *gin.Context) {
 		listSpaceRows(c, db, `SELECT COALESCE(jsonb_agg(jsonb_build_object('id',s.id,'ownerName',a.name,
     'warehouseCount',jsonb_array_length(COALESCE(a.state->'warehouses','[]')),
     'memberCount',(SELECT count(*) FROM space_members m WHERE m.space_id=s.id)) ORDER BY a.name),'[]')
     FROM spaces s JOIN accounts a ON a.id=s.owner_account_id`)
 	})
-	secured.GET("/audit-events", func(c *gin.Context) {
+	secured.GET("/audit-events", requirePlatformPermission("audit.read"), func(c *gin.Context) {
 		listSpaceRows(c, db, `SELECT COALESCE(jsonb_agg(jsonb_build_object('id',e.id,'adminName',p.name,'accountName',a.name,
     'disabled',e.disabled,'time',e.occurred_at) ORDER BY e.id DESC),'[]')
     FROM (SELECT * FROM platform_audit ORDER BY id DESC LIMIT 200) e
     JOIN platform_admins p ON p.id=e.admin_id JOIN accounts a ON a.id=e.account_id`)
 	})
-	secured.PATCH("/accounts/:id", func(c *gin.Context) {
+	secured.PATCH("/accounts/:id", requirePlatformPermission("accounts.status"), func(c *gin.Context) {
 		var input struct{ Disabled *bool }
 		if !bindResource(c, &input) {
 			return

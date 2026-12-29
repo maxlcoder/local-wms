@@ -1,0 +1,44 @@
+:root {
+  --work-bg:#f7f4f3;
+  --work-surface:#fff;
+  --work-subtle:#fbf7f8;
+  --work-border:#ece4e6;
+  --work-text:#30252b;
+  --work-muted:#736671;
+  --work-accent:#854054;
+  --work-accent-soft:#f8ebf0;
+  --work-radius:14px;
+}
+body { background:var(--work-bg); color:var(--work-text); }
+.space-bar,.member-card,.product-library article,.library-filters {
+  background:var(--work-surface);
+  border-color:var(--work-border);
+  border-radius:var(--work-radius);
+}
+.library-toolbar > button,.library-controls button,.catalog-editor button {
+  min-height:36px;
+  font-weight:600;
+}
+.product-library article { padding:clamp(14px, 2vw, 22px); }
+.library-name { row-gap:4px; }
+.library-name strong { font-size:16px; }
+.library-name small,.library-sku { color:var(--work-muted); }
+.library-filters,.catalog-editor .catalog-sku,.catalog-option {
+  background:var(--work-subtle);
+  border-color:var(--work-border);
+}
+.catalog-editor .catalog-sku,.catalog-option { border-radius:12px; padding:12px; }
+.catalog-editor input,.catalog-editor select,.catalog-editor button,
+.product-library :is(input,select,button) { border-color:var(--work-border); border-radius:9px; }
+.catalog-editor label { font-size:13px; font-weight:600; }
+.catalog-editor label :is(input,select) { margin-top:5px; min-height:38px; font-weight:400; }
+.catalog-editor button[type=submit],.product-library .library-primary { background:var(--work-accent); border-color:var(--work-accent); color:white; }
+.catalog-editor :is(input,select,button):focus-visible,.product-library :is(input,select,button):focus-visible {
+  outline:2px solid var(--work-accent);
+  outline-offset:2px;
+}
+.catalog-thumbnail { display:block; width:48px; height:48px; border-radius:9px; flex:none; }
+.stock-identity { display:flex; gap:10px; min-width:0; align-items:center; }
+.stock-identity > div { min-width:0; overflow-wrap:anywhere; }
+.stock-identity strong { display:block; }
+.stock-identity small { display:block; margin-top:3px; color:var(--work-muted); line-height:1.4; }

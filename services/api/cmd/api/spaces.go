@@ -195,7 +195,7 @@ func registerSpaceRoutes(api *gin.RouterGroup, db *pgxpool.Pool) {
 			listSpaceRows(c, db, query, c.Param("spaceId"))
 		}
 	}
-	group.GET("/invitations", ownerList(`SELECT COALESCE(jsonb_agg(jsonb_build_object('id',i.id,'name',a.name,'status',i.status,'grants',i.grants)),'[]') FROM space_invitations i JOIN accounts a ON a.id=i.account_id WHERE i.space_id=$1 AND i.status='pending'`))
+	group.GET("/invitations", ownerList(`SELECT COALESCE(jsonb_agg(jsonb_build_object('id',i.id,'name',a.name,'status',i.status,'grants',i.grants) ORDER BY CASE i.status WHEN 'pending' THEN 0 ELSE 1 END,a.name,i.id),'[]') FROM space_invitations i JOIN accounts a ON a.id=i.account_id WHERE i.space_id=$1`))
 	group.GET("/members", ownerList(`SELECT COALESCE(jsonb_agg(jsonb_build_object('id',a.id,'name',a.name,'grants',(SELECT COALESCE(jsonb_agg(jsonb_build_object('warehouseId',g.warehouse_id,'role',g.role,'canExport',g.can_export,'canRecover',g.can_recover)),'[]') FROM warehouse_grants g WHERE g.space_id=m.space_id AND g.account_id=m.account_id))),'[]') FROM space_members m JOIN accounts a ON a.id=m.account_id WHERE m.space_id=$1`))
 	group.GET("/audit-events", ownerList(`SELECT COALESCE(jsonb_agg(jsonb_build_object('actorAccountId',actor_account_id,'actorName',a.name,'warehouseId',warehouse_id,'action',action,'detail',detail,'time',occurred_at) ORDER BY events.id DESC),'[]') FROM (SELECT * FROM space_audit WHERE space_id=$1 ORDER BY id DESC LIMIT 200) events JOIN accounts a ON a.id=events.actor_account_id`))
 	group.POST("/invitations", spaceMutation(db, "invite"))

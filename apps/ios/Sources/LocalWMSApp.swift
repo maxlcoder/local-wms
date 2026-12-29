@@ -22,6 +22,7 @@ private struct SpaceMember: Decodable, Identifiable {
 private struct SentInvitation: Decodable, Identifiable {
     let id: String
     let name: String
+    let status: String
 }
 private struct Space: Decodable, Identifiable {
     let id: String
@@ -203,7 +204,8 @@ private struct APIError: LocalizedError {
 
     private func loadMembers() async throws {
         members = try await request(scoped("members"))
-        sentInvitations = try await request(scoped("invitations"))
+        let records: [SentInvitation] = try await request(scoped("invitations"))
+        sentInvitations = records.filter { $0.status == "pending" }
     }
 
     func refreshMembers() async {
@@ -261,6 +263,29 @@ private struct APIError: LocalizedError {
         }
     }
 
+    func refreshInvitations() async {
+        _ = await perform { invitations = try await request("invitations") }
+    }
+
+    func changePassword(current: String, new: String) async -> Bool {
+        await perform {
+            _ = try await requestData("accounts/current/password",
+                body: ["currentPassword": current, "newPassword": new], method: "PUT")
+            clearSession()
+            error = "密码已修改，请重新登录"
+        }
+    }
+
+    private func clearSession() {
+        session = nil
+        inventory = Inventory()
+        spaces = []
+        invitations = []
+        members = []
+        sentInvitations = []
+        currentSpace = ""
+    }
+
     func signOut() async {
         await perform {
             guard let session, let url = URL(string: server.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/sessions/current") else { return }
@@ -271,13 +296,7 @@ private struct APIError: LocalizedError {
             guard let status = (response as? HTTPURLResponse)?.statusCode, status == 204 || status == 401 else {
                 throw APIError(message: "无法注销当前会话")
             }
-            self.session = nil
-            inventory = Inventory()
-            spaces = []
-            invitations = []
-            members = []
-            sentInvitations = []
-            currentSpace = ""
+            clearSession()
         }
     }
 }
@@ -301,6 +320,11 @@ private struct Action: Identifiable {
     var body: some Scene { WindowGroup { Home() } }
 }
 
+private enum AccountSheet: String, Identifiable {
+    case inbox, profile, password
+    var id: String { rawValue }
+}
+
 private struct Home: View {
     @StateObject private var store = InventoryStore()
     @State private var server = "http://localhost:8080"
@@ -310,6 +334,8 @@ private struct Home: View {
     @State private var selected = ""
     @State private var query = ""
     @State private var action: Action?
+    @State private var accountSheet: AccountSheet?
+    @State private var confirmSignOut = false
 
     private var warehouse: Warehouse? {
         store.inventory.warehouses.first { $0.id == selected } ?? store.inventory.warehouses.first
@@ -323,11 +349,30 @@ private struct Home: View {
             }
             .navigationTitle("衣仓")
             .toolbar {
-                if store.session != nil {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("退出") { Task { await store.signOut() } }.disabled(store.busy)
+                if let session = store.session {
+                    ToolbarItemGroup(placement: .navigationBarTrailing) {
+                        Button { accountSheet = .inbox } label: {
+                            Image(systemName: store.invitations.isEmpty ? "envelope" : "envelope.badge")
+                        }.accessibilityLabel("站内消息，\(store.invitations.count)条待处理")
+                        Menu {
+                            Button { accountSheet = .profile } label: { Label("个人信息", systemImage: "person.crop.circle") }
+                            Button { accountSheet = .password } label: { Label("修改密码", systemImage: "key") }
+                            Button(role: .destructive) { confirmSignOut = true } label: {
+                                Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
+                            }
+                        } label: {
+                            Text(String(session.name.prefix(1)).uppercased())
+                                .font(.caption.bold()).padding(8)
+                                .background(Circle().fill(Color.accentColor.opacity(0.16)))
+                        }.accessibilityLabel("账户菜单")
                     }
                 }
+            }
+            .confirmationDialog("退出登录？", isPresented: $confirmSignOut) {
+                Button("退出登录", role: .destructive) { Task { await store.signOut() } }
+            }
+            .sheet(item: $accountSheet) { sheet in
+                AccountPanel(sheet: sheet, store: store)
             }
             .sheet(item: $action) { action in ActionForm(action: action, store: store) }
             .sheet(item: $store.exportFile) { file in
@@ -395,10 +440,6 @@ private struct Home: View {
                         Text(space.owned ? "我的空间" : space.name + "的空间").tag(space.id)
                     }
                 }.disabled(store.busy)
-                ForEach(store.invitations) { invitation in
-                    Button("接受来自" + invitation.name + "的邀请") { Task { await store.accept(invitation) } }
-                        .disabled(store.busy)
-                }
             }
             if store.ownsSpace {
                 NavigationLink("商品库") { ProductLibrary(store: store, action: $action) }
@@ -465,6 +506,68 @@ private struct Home: View {
                     Button(operation.title) { action = operation }
                 }
             }.buttonStyle(.borderless)
+        }
+    }
+}
+
+private struct AccountPanel: View {
+    let sheet: AccountSheet
+    @ObservedObject var store: InventoryStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var current = ""
+    @State private var new = ""
+    @State private var confirmation = ""
+
+    private var title: String {
+        switch sheet {
+        case .inbox: return "站内消息"
+        case .profile: return "个人信息"
+        case .password: return "修改密码"
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                switch sheet {
+                case .inbox:
+                    if store.invitations.isEmpty { Text("暂无待处理的消息") }
+                    ForEach(store.invitations) { invitation in
+                        Section("空间授权邀请") {
+                            Text(invitation.name + " 邀请你加入其空间。")
+                            Button("接受邀请") { Task { await store.accept(invitation) } }
+                        }
+                    }
+                case .profile:
+                    LabeledContent("账户名称", value: store.session?.name ?? "")
+                case .password:
+                    Section {
+                        SecureField("当前密码", text: $current).textContentType(.password)
+                        SecureField("新密码", text: $new).textContentType(.newPassword)
+                        SecureField("确认新密码", text: $confirmation).textContentType(.newPassword)
+                        if !confirmation.isEmpty && new != confirmation {
+                            Text("两次输入的新密码不一致").foregroundStyle(.red)
+                        }
+                        Button("保存密码") {
+                            Task { if await store.changePassword(current: current, new: new) { dismiss() } }
+                        }.disabled(current.isEmpty || new.utf8.count < 8 || new.utf8.count > 72 || new != confirmation)
+                    } footer: {
+                        Text("改密后，所有设备都需要重新登录。")
+                    }
+                }
+            }
+            .disabled(store.busy)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("关闭") { dismiss() } } }
+            .task { if sheet == .inbox { await store.refreshInvitations() } }
+            .refreshable { if sheet == .inbox { await store.refreshInvitations() } }
+            .alert("操作提示", isPresented: Binding(
+                get: { store.session != nil && store.error != nil },
+                set: { if !$0 { store.error = nil } }
+            )) { Button("确定", role: .cancel) { store.error = nil } } message: {
+                Text(store.error ?? "")
+            }
         }
     }
 }

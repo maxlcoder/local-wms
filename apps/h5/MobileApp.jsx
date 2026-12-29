@@ -1,4 +1,5 @@
-import Spaces, {canOperate, exportWarehouse} from '../shared/Spaces';
+import AccountTools from '../shared/AccountTools';
+import Spaces, {canOperate, exportWarehouse, useMemberPage} from '../shared/Spaces';
 import {CaptchaImage,useCaptcha} from '@local-wms/shared/captcha';
 import {damagedTotal} from '@local-wms/shared/damaged-stock';
 import WarehouseSync from '@local-wms/shared/warehouse-sync';
@@ -10,6 +11,7 @@ import {
 } from 'antd-mobile';
 import {api, saveResource} from '@local-wms/shared/api';
 import CatalogEditor from '@local-wms/shared/catalog';
+import '../shared/workspaceTheme.css';
 import './mobile.css';
 
 const sessionKey = 'wms-session';
@@ -116,6 +118,8 @@ function buildCommand(command, values) {
 export default function MobileApp() {
   const [library,setLibrary] = useState(false);
   const [session, setSession] = useState(() => JSON.parse(sessionStorage.getItem(sessionKey) || 'null'));
+  const memberPage = useMemberPage();
+  const [spaceRevision,setSpaceRevision] = useState(0);
   const [space,setSpace] = useState(session?.spaceId ?? '');
   const client = session ? {token:session.token,space} : null;
   const [state, updateState] = useState(null);
@@ -222,13 +226,14 @@ export default function MobileApp() {
 
   const feedback = error && <NoticeBar color="alert" content={error} wrap/>;
   return <>
-    <NavBar back={null} className="mobile-header" right={session && <Button size="mini" disabled={busy}
-      onClick={() => run(async () => { await api('sessions/current',session.token,undefined,'DELETE'); updateSession(null); })}>退出</Button>}>
+    <NavBar back={null} className="mobile-header" right={session && <AccountTools key={session.token} session={session} mobile disabled={busy || !!command}
+      onAccepted={()=>setSpaceRevision(n=>n+1)} onSignedOut={message=>{updateSession(null);setError(message ?? '');}}/>}>
       衣仓
     </NavBar>
     <main className="mobile-main">
       {!command && feedback}
-      {session && <Spaces key={session.token} session={session} space={space} disabled={busy || !!command || !!state && (library || switching)} onChange={switchSpace} manageMembers warehouses={state?.warehouses}/>}
+      {session && <Spaces key={session.token+spaceRevision} session={session} space={space} disabled={busy || !!command || !!state && (library || switching)} onChange={switchSpace} memberPage={memberPage} warehouses={state?.warehouses}/>}
+      <div hidden={!!session && memberPage}>
       {!session ? <Login busy={busy} submit={(register,values) =>
         run(async () => updateSession(await api(register ? 'accounts' : 'sessions',null,values)))}/>
       : !state ? <p role="status">{error ? '暂时无法读取库存' : '正在读取库存…'}</p> : <>
@@ -259,10 +264,12 @@ export default function MobileApp() {
             {found.length ? <List className="mobile-list">{found.map(p => {
               const balance = warehouse.stock[p.id];
               return <List.Item key={p.id} extra={<Tag color={balance <= p.threshold ? 'warning' : 'success'}>可售 {balance} {p.unit}</Tag>}>
-                {(p.image || p.productImage) && <img className="catalog-thumbnail" src={p.image || p.productImage} alt={p.name}/>}
-                <strong>{p.name}{p.archived ? " · 已移除" : ""}</strong>
-                <div className="mobile-meta">{p.code} · {p.spec} · {p.category}{p.skuCode && " · SKU "+p.skuCode}</div>
-                <div>规格残次 {warehouse.damaged?.[p.id] ?? 0} {p.unit} · 本仓整款残次 {damagedTotal([warehouse],p)}</div>
+                <div className="stock-identity">
+                  {(p.image || p.productImage) && <img className="catalog-thumbnail" src={p.image || p.productImage} alt="" loading="lazy"/>}
+                  <div><strong>{p.name}{p.archived ? " · 已移除" : ""}</strong>
+                    <small>{p.code} · {p.spec} · {p.category}{p.skuCode && " · SKU "+p.skuCode}</small></div>
+                </div>
+                <div className="stock-detail">规格残次 {warehouse.damaged?.[p.id] ?? 0} {p.unit} · 本仓整款残次 {damagedTotal([warehouse],p)}</div>
                 <Space wrap className="item-actions">{[...(p.archived ? ['sale','count'] : ['receipt','sale','count']), ...(warehouse.damaged?.[p.id] > 0 ? ['recovery'] : [])].filter(kind=>canOperate(state,warehouse,kind)).map(kind =>
                   <Button size="mini" key={kind} onClick={() => open(kind,{...p,balance,damagedBalance:warehouse.damaged?.[p.id] ?? 0})}>{actions[kind]}</Button>)}
                   {owner && p.productId &&
@@ -280,6 +287,7 @@ export default function MobileApp() {
           })}</List> : <Empty description="暂无库存流水"/>}
         </> : <Empty description={owner ? "创建第一个仓库后开始管理库存" : "暂无已授权的仓库"}/>}
       </>}
+      </div>
     </main>
     <Popup visible={switching} onMaskClick={() => setSwitching(false)} bodyClassName="mobile-sheet">
       <NavBar back={null} right={<Button size="mini" onClick={() => setSwitching(false)}>关闭</Button>}>切换仓库</NavBar>
